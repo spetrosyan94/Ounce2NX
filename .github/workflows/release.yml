@@ -211,6 +211,8 @@ jobs:
           path: dist
       - name: Build
         run: ./scripts/build-macapp.sh --toolkit dist --out out
+      - name: Desktop regression tests
+        run: python3 -m unittest discover -s tests
       - name: Test
         run: ./scripts/test-macapp.sh out/Ounce2NX-macos-arm64.zip
       - uses: actions/upload-artifact@v7

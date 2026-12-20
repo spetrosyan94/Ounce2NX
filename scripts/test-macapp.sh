@@ -5,7 +5,7 @@
 # empty data folder as the app's first start does it, then the checkout's
 # own checks (doctor), the extractor's packages, a compute shader through
 # the translator's self-test and the compiler, and the libraries the tools
-# load. No window opens: that part is checked by hand. The counterpart of
+# load. Set O2N_TEST_UI=1 to exercise the window. The counterpart of
 # scripts/test-appimage.sh.
 #
 # usage: scripts/test-macapp.sh <Ounce2NX-macos-arm64.zip>
@@ -43,6 +43,7 @@ for u in bash sh cat grep sed rm mktemp dirname uname head env; do
     p="$(PATH=/usr/bin:/bin command -v "$u" || true)"
     if [ -n "$p" ]; then ln -s "$p" "$T/bin/$u"; fi
 done
+HOST_PATH="$PATH"
 export PATH="$T/bin" HOME="$T/user"
 unset PYTHONPATH PYTHONHOME DOTNET_ROOT
 DATA="$T/user/Library/Ounce2NX"
@@ -115,4 +116,7 @@ print(json.load(open(sys.argv[1]))["changes"][-1]["id"])' "$CO/tools/shaders/uam
 got="$("$CO/external/bin/o2n-uam" --o2n-id)" || true
 [ "$got" = "$want" ] ||
     fail "the compiler prints source id '$got', changes.json's newest is $want"
+if [ "${O2N_TEST_UI:-0}" = 1 ]; then
+    PATH="$HOST_PATH" "$PY" -I "$ROOT/scripts/test-mac-ui.py" "$A" "$CO" "$PY"
+fi
 echo "test-macapp: ok (macOS $(/usr/bin/sw_vers -productVersion))"

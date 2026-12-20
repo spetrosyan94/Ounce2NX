@@ -56,3 +56,29 @@ class DBITests(unittest.TestCase):
             self.addCleanup(saved.unlink)
             self.assertIn(str(saved), str(error.exception))
             self.assertEqual(saved.read_bytes(), b"old")
+
+    def test_refuse_wrong_storage_and_duplicate_names(self):
+        self.sd.sd = 7
+        self.sd.cache = {}
+        handles = struct.pack("<III", 2, 8, 9)
+        info = bytes(48) + dbi.string("folder")
+        for store in (7, 8):
+            entry = struct.pack("<I", store) + info
+            self.sd.op = Mock(side_effect=[handles, entry, entry])
+            with self.assertRaises(dbi.card.CardError):
+                self.sd.children(1)
+            self.assertFalse(self.sd.cache)
+
+    def test_streamed_readback(self):
+        self.sd.lookup = Mock(return_value=(42, False, 4))
+        self.sd.op = Mock(side_effect=lambda *args, sink: (sink(b"ab"), sink(b"cd")))
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"_abcd_")
+            f.flush()
+            self.assertTrue(self.sd.holds(f.name, 1, 4, "sample", True))
+            self.assertFalse(self.sd.holds(f.name, 0, 4, "sample", True))
+
+    def test_reject_short_usb_write(self):
+        self.sd.handle.bulkWrite.return_value = 1
+        with self.assertRaisesRegex(dbi.card.CardError, "Short USB write"):
+            self.sd._write(b"partial")

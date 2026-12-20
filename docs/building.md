@@ -145,3 +145,17 @@ The Apple silicon port builds on [robbcocco's work](https://github.com/robbcocco
 | `hacbrewpack not found` | run `scripts/build-hacbrewpack.sh` |
 | The install stays at "checking" | the console lacks signature patches |
 | "No game files for this title" | copy the game (`sdftp.py push-game`) |
+
+### macOS regression checks
+
+Run `python3 -m unittest discover -s tests` for the card, DBI protocol and
+job progress tests. No console is required. To include window navigation
+and DBI selection on a logged-in Mac, run:
+
+```bash
+O2N_TEST_UI=1 scripts/test-macapp.sh dist/Ounce2NX-macos-arm64.zip
+```
+
+The test launches the packaged window with a temporary home and checkout,
+checks the five rendered pages and the saved USB choice, then exits.
+It does not transfer files to a console.
