@@ -175,7 +175,7 @@ ifeq ($(FRONT),game)
 # clashes with that file's). vpx_mem.c's malloc / free become movie_vpx.c's
 # o2n_vpx_malloc / o2n_vpx_free, which take big blocks from the GPU arena.
 VPX_DIR    := $(TOPDIR)/../third_party/libvpx
-VPX_SRC    := $(filter-out $(VPX_DIR)/vpx_util/vpx_thread.c,$(shell find $(VPX_DIR) -name '*.c'))
+VPX_SRC    := $(filter-out $(VPX_DIR)/vpx_util/vpx_thread.c,$(sort $(shell find $(VPX_DIR) -name '*.c')))
 VPX_OBJ    := $(patsubst $(VPX_DIR)/%.c,vpx/%.o,$(VPX_SRC))
 VPX_CFLAGS := -O2 $(ARCH) -ffunction-sections -fdata-sections -D__SWITCH__ -DNDEBUG -w \
               -I$(VPX_DIR) -I$(VPX_DIR)/config $(foreach dir,$(LIBDIRS),-I$(dir)/include)
@@ -262,10 +262,11 @@ benchfast%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tool
 # Which uam that is ("o2n" or "stock") stays in the file uam-kind, written
 # only when it changes. The upscaler shaders and nvn_upscale.o (the one user
 # of O2N_UAM_PATCHED) depend on it: Ounce2NX's uam built after a first make
-# rebuilds them at the next make.
+# rebuilds them at the next make. (Read and written with the shell: make
+# 3.81, macOS's, has no $(file).)
 O2N_UAM_KIND := $(if $(wildcard $(O2N_UAM)),o2n,stock)
-ifneq ($(file < uam-kind),$(O2N_UAM_KIND))
-$(file > uam-kind,$(O2N_UAM_KIND))
+ifneq ($(shell cat uam-kind 2>/dev/null),$(O2N_UAM_KIND))
+$(shell printf '%s\n' $(O2N_UAM_KIND) > uam-kind)
 endif
 ifeq ($(O2N_UAM_KIND),stock)
 $(info Ounce2NX's uam is not built (make shader-tools): this runtime keeps its present upscalers off)

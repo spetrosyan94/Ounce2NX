@@ -5,8 +5,8 @@ desktop app's download helper (tools/engine/o2n_fetch.py) installs it into a
 checkout of the same commit.
 
 usage: scripts/build-toolkit.py [--commit SHA] [--out DIR] [--allow-libs]
-       scripts/build-toolkit.py --check FILE...   (the Linux checks below on
-                                                   other binaries: the app's)
+       scripts/build-toolkit.py --check FILE...   (this system's checks below
+                                                   on other binaries: the app's)
 
 It holds what a user would otherwise build with devkitPro, meson and the
 .NET SDK:
@@ -45,8 +45,16 @@ On Linux every binary may link only the C and C++ runtimes (a plain system
 has nothing else), and may need no newer glibc and libstdc++ than Ubuntu
 22.04 has (GLIBC_2.35, GLIBCXX_3.4.30; checked with binutils' objdump). So
 build a release's tools on such a system, without jemalloc (uam links it
-only where it is installed; its output is the same). --allow-libs skips
-both checks, for a local test only.
+only where it is installed; its output is the same).
+
+On macOS every binary may link only the system's libraries (/usr/lib,
+/System/Library) and libraries beside it (@rpath, @loader_path and
+@executable_path ones: the .NET runtime's own), and must run on macOS 12.0,
+the oldest .NET 10 runs on (its minimum in LC_BUILD_VERSION; checked with
+otool). scripts/build-hacbrewpack.sh and build-shader-tools.sh build for it
+(MACOSX_DEPLOYMENT_TARGET); no Homebrew library goes in.
+
+--allow-libs skips these checks, for a local test only.
 """
 
 import argparse
@@ -225,6 +233,8 @@ EXECUTABLES = ("external/xlate/o2n_xlate", "external/xlate/o2n_xlate.exe")
 
 # The oldest Linux a toolkit is for: Ubuntu 22.04.
 OLDEST = {"GLIBC": (2, 35), "GLIBCXX": (3, 4, 30)}
+# The oldest macOS: the oldest the translator's .NET 10 runs on.
+OLDEST_MACOS = (12, 0)
 
 
 def newest_versions(path):
@@ -267,6 +277,72 @@ def check_libs(files):
             "\n(build on an older system without them, or --allow-libs for a local test)")
 
 
+def is_macho(path):
+    """A Mach-O file: one architecture, or several (a universal binary)."""
+    with open(path, "rb") as f:
+        head = f.read(8)
+    if head[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+                    b"\xfe\xed\xfa\xce"):
+        return True
+    # A universal binary's count of architectures follows its magic, which a
+    # Java class file shares (its version is there, 45 and up).
+    return head[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") and \
+        0 < int.from_bytes(head[4:8], "big") < 20
+
+
+def otool(flag, path):
+    """otool's lines for the file, without its own name (one per architecture)."""
+    r = subprocess.run(["otool", flag, path], capture_output=True, text=True)
+    if r.returncode != 0:
+        die("otool %s %s failed: %s" % (flag, path, r.stderr.strip()))
+    return [line for line in r.stdout.splitlines()
+            if not (line.endswith(":") and line.startswith(path))]
+
+
+def check_macho(files):
+    """macOS: each Mach-O links only the system's libraries and its own
+    beside it, and runs on OLDEST_MACOS."""
+    if not shutil.which("otool"):
+        die("otool (Xcode's command line tools) is needed to check the binaries")
+    oldest = ".".join(map(str, OLDEST_MACOS))
+    bad = []
+    for rel, src in files:
+        if not is_macho(src):
+            continue
+        # A library's own install name is listed with what it links.
+        ids = {line.strip() for line in otool("-D", src)}
+        for line in otool("-L", src):
+            lib = line.strip().split(" (compatibility version", 1)[0]
+            if not lib or lib in ids or lib.startswith(("/usr/lib/", "/System/Library/")):
+                continue
+            # A library beside it goes with it (the .NET runtime's own).
+            prefix, _, rest = lib.partition("/")
+            if prefix in ("@rpath", "@loader_path", "@executable_path") and os.path.isfile(
+                    os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(src)), rest))):
+                continue
+            bad.append("%s links %s" % (rel, lib))
+        # The minimum of each architecture: LC_BUILD_VERSION's minos, or the
+        # older LC_VERSION_MIN_MACOSX's version.
+        mins, cmd = [], None
+        for line in otool("-l", src):
+            words = line.split()
+            if words[:1] == ["cmd"]:
+                cmd = words[1] if len(words) > 1 else None
+            elif (cmd == "LC_BUILD_VERSION" and words[:1] == ["minos"]) or \
+                    (cmd == "LC_VERSION_MIN_MACOSX" and words[:1] == ["version"]):
+                mins.append(words[1])
+        if not mins:
+            bad.append("%s names no oldest macOS" % rel)
+        for v in sorted(set(mins)):
+            if tuple(int(x) for x in v.split(".")) > OLDEST_MACOS:
+                bad.append("%s needs macOS %s (the toolkit is for %s)" % (rel, v, oldest))
+    if bad:
+        die("not every macOS %s or newer runs these:\n  " % oldest + "\n  ".join(bad) +
+            "\n(build them with MACOSX_DEPLOYMENT_TARGET=%s: the build scripts set it, but a "
+            "tool built before must be built again (uam: remove external/uam-src/build "
+            "first); or --allow-libs for a local test)" % oldest)
+
+
 def licences(files):
     """Adds build/licenses/: the licence texts of what the toolkit holds,
     with their index (scripts/collect-licenses.py)."""
@@ -291,6 +367,11 @@ def main():
     ap.add_argument("--check", nargs="+", metavar="FILE")
     a = ap.parse_args()
     if a.check:
+        if system_tag()[0] == "macos":
+            check_macho([(f, f) for f in a.check])
+            print("build-toolkit: %d file(s) run on macOS %s and newer" % (
+                len(a.check), ".".join(map(str, OLDEST_MACOS))))
+            return
         check_libs([(f, f) for f in a.check])
         print("build-toolkit: %d file(s) run on Ubuntu 22.04 and newer" % len(a.check))
         return
@@ -306,6 +387,8 @@ def main():
     files = collect()
     if osn == "linux" and not a.allow_libs:
         check_libs(files)
+    elif osn == "macos" and not a.allow_libs:
+        check_macho(files)
     licences(files)
     os.makedirs(a.out, exist_ok=True)
     hbp_name, hbp = hacbrewpack_source(a.out)

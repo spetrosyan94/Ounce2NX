@@ -9,6 +9,7 @@ games/*/local.ini.*.tmp
 games/*/copied.json
 
 # Build output
+/dist/
 build/
 app/build/
 *.elf

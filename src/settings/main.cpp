@@ -6,6 +6,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__APPLE__)
+#include <unistd.h>
+#endif
+
 #include "games.hpp"
 #include "kit.hpp"
 #include "screens.hpp"
@@ -63,10 +67,24 @@ int main(int argc, char* argv[])
     o2n::ui::loadGames();
 
     brls::Platform::APP_LOCALE_DEFAULT = brls::LOCALE_EN_US;
+#if defined(__APPLE__)
+    // borealis changes to the executable's folder (SDL_GetBasePath()) in
+    // init(): back to the one it was started in afterwards, which ./sd and
+    // the O2N_UI_* paths are relative to, as on Linux.
+    char* cwd = getcwd(nullptr, 0);
+#endif
     if (!brls::Application::init()) {
         brls::Logger::error("borealis did not start");
         return EXIT_FAILURE;
     }
+#if defined(__APPLE__)
+    if (cwd) {
+        if (chdir(cwd) != 0) {
+            brls::Logger::warning("could not go back to {}", cwd);
+        }
+        std::free(cwd);
+    }
+#endif
     brls::Application::createWindow("Ounce2NX settings");
 #ifdef __SWITCH__
     useStandardFont();

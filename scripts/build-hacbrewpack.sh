@@ -38,7 +38,16 @@ command -v git >/dev/null || { echo "hacbrewpack: git is required" >&2; exit 1; 
 command -v make >/dev/null || { echo "hacbrewpack: make is required" >&2; exit 1; }
 command -v cc >/dev/null || { echo "hacbrewpack: a C compiler is required" >&2; exit 1; }
 command -v curl >/dev/null || { echo "hacbrewpack: curl is required" >&2; exit 1; }
-command -v sha256sum >/dev/null || { echo "hacbrewpack: sha256sum is required" >&2; exit 1; }
+command -v sha256sum >/dev/null || command -v shasum >/dev/null ||
+    { echo "hacbrewpack: sha256sum or shasum is required" >&2; exit 1; }
+# SHA-256 of a file: sha256sum, or shasum where there is none (macOS before 15).
+sum() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 "$1" | cut -d' ' -f1; }
+JOBS=$(getconf _NPROCESSORS_ONLN)
+# On macOS, the oldest system the shipped tools run on (the same as the
+# translator's .NET 10); without it the compiler takes this computer's.
+if [ "$(uname -s)" = Darwin ]; then
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+fi
 
 mkdir -p "$ROOT/external/bin"
 if [ ! -d "$SRC/.git" ]; then
@@ -56,10 +65,10 @@ if [ ! -f "$SRC/src/config.mk" ]; then
 fi
 
 # --- Mbed TLS -----------------------------------------------------------------
-if [ ! -f "$MBED_TAR" ] || [ "$(sha256sum "$MBED_TAR" | cut -d' ' -f1)" != "$MBED_SHA256" ]; then
+if [ ! -f "$MBED_TAR" ] || [ "$(sum "$MBED_TAR")" != "$MBED_SHA256" ]; then
     echo "hacbrewpack: fetching Mbed TLS $MBED_VERSION"
     curl -sSfL -o "$MBED_TAR.tmp" "$MBED_URL"
-    if [ "$(sha256sum "$MBED_TAR.tmp" | cut -d' ' -f1)" != "$MBED_SHA256" ]; then
+    if [ "$(sum "$MBED_TAR.tmp")" != "$MBED_SHA256" ]; then
         rm -f "$MBED_TAR.tmp"
         echo "hacbrewpack: the Mbed TLS archive does not have the pinned SHA-256" >&2
         exit 1
@@ -75,11 +84,12 @@ CONFIG="$MBED/include/mbedtls/config.h"
 # mbedtls_cipher_finish without an output length, which 2.6.1 refused with
 # an error and 2.16.12 checks only with MBEDTLS_CHECK_PARAMS (otherwise it
 # writes through the null pointer). A failed check returns the error, as in
-# 2.6.1.
-sed -i -e 's|^//#define MBEDTLS_CMAC_C$|#define MBEDTLS_CMAC_C|' \
+# 2.6.1. (-i with a suffix: GNU and BSD sed read it the same.)
+sed -i.orig -e 's|^//#define MBEDTLS_CMAC_C$|#define MBEDTLS_CMAC_C|' \
     -e 's|^//#define MBEDTLS_CHECK_PARAMS$|#define MBEDTLS_CHECK_PARAMS|' \
     -e 's|^//#define MBEDTLS_PARAM_FAILED( cond ) *assert( cond )$|#define MBEDTLS_PARAM_FAILED( cond ) ((void) 0)|' \
     "$CONFIG"
+rm -f "$CONFIG.orig"
 for opt in MBEDTLS_CMAC_C MBEDTLS_CHECK_PARAMS MBEDTLS_CIPHER_MODE_XTS MBEDTLS_CIPHER_MODE_CTR \
         MBEDTLS_PKCS1_V21; do
     grep -q "^#define $opt\$" "$CONFIG" || {
@@ -87,19 +97,20 @@ for opt in MBEDTLS_CMAC_C MBEDTLS_CHECK_PARAMS MBEDTLS_CIPHER_MODE_XTS MBEDTLS_C
 done
 grep -q "^#define MBEDTLS_PARAM_FAILED( cond ) ((void) 0)$" "$CONFIG" || {
     echo "hacbrewpack: Mbed TLS's config.h does not set MBEDTLS_PARAM_FAILED" >&2; exit 1; }
-make -C "$MBED" -j"$(nproc)" lib >/dev/null
+make -C "$MBED" -j"$JOBS" lib >/dev/null
 
 # --- hacBrewPack --------------------------------------------------------------
 # Its own objects are rebuilt every time (they depend on the headers above).
 ( cd "$SRC/src" && rm -f ./*.o hacbrewpack )
-make -C "$SRC/src" -j"$(nproc)" hacbrewpack \
+make -C "$SRC/src" -j"$JOBS" hacbrewpack \
     INCLUDE="-I $MBED/include" LIBDIR="$MBED/library"
 # Linked against the new Mbed TLS, not the copy in the checkout: the former
 # has mbedtls_platform_zeroize, only the latter mbedtls_gf128mul_x_ble.
+# (Mach-O symbol names start with an underscore.)
 if command -v nm >/dev/null; then
     syms=$(nm "$SRC/src/hacbrewpack")
-    if ! grep -q " T mbedtls_platform_zeroize$" <<<"$syms" \
-            || grep -q " T mbedtls_gf128mul_x_ble$" <<<"$syms"; then
+    if ! grep -Eq " T _?mbedtls_platform_zeroize$" <<<"$syms" \
+            || grep -Eq " T _?mbedtls_gf128mul_x_ble$" <<<"$syms"; then
         echo "hacbrewpack: the binary is not linked against Mbed TLS $MBED_VERSION" >&2
         exit 1
     fi

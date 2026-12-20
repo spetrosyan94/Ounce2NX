@@ -52,7 +52,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shaders"))
 import o2n_cra  # noqa: E402
-from o2n_shextract import saved_modules  # noqa: E402
+from o2n_shextract import mac_litter, saved_modules  # noqa: E402
 
 EBML = b"\x1a\x45\xdf\xa3"
 SEGMENT = b"\x18\x53\x80\x67"
@@ -263,6 +263,10 @@ def find_movies(romfs, nros):
             continue
     for top, dirs, files in os.walk(romfs):
         dirs.sort()
+        if sys.platform == "darwin":
+            # What macOS leaves in a dump on a FAT or exFAT drive is not the
+            # game's; other systems do not write it.
+            files = [n for n in files if not mac_litter(n)]
         for name in sorted(files):
             full = os.path.join(top, name)
             rel = os.path.relpath(full, romfs).replace(os.sep, "/")

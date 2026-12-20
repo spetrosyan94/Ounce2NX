@@ -47,7 +47,9 @@ import os
 import platform
 import re
 import shutil
+import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -103,6 +105,16 @@ def system_tag():
     else:
         osn = sys.platform
     m = platform.machine().lower()
+    # A Python for Intel Macs runs under Rosetta on Apple silicon and sees an
+    # x86_64 machine; the tools are for the machine itself.
+    if osn == "macos" and m == "x86_64":
+        try:
+            r = subprocess.run(["/usr/sbin/sysctl", "-n", "sysctl.proc_translated"],
+                               capture_output=True, text=True)
+            if r.stdout.strip() == "1":
+                m = "arm64"
+        except OSError:
+            pass
     arch = {"amd64": "x86_64", "x64": "x86_64", "aarch64": "arm64"}.get(m, m)
     return osn, arch
 
@@ -138,6 +150,16 @@ def request(url, accept="application/vnd.github+json"):
                           "with a clone instead.")
         raise Failure("http_error", "GitHub answered %d for %s." % (e.code, url.split("?")[0]))
     except urllib.error.URLError as e:
+        if isinstance(e.reason, ssl.SSLCertVerificationError):
+            # Not the network: this Python cannot check GitHub's certificate,
+            # mostly a python.org Python on macOS whose certificates were never
+            # installed.
+            fix = ("Run 'Install Certificates.command' in the Python folder of Applications "
+                   "(python.org's Python), or use Homebrew's python3."
+                   if sys.platform == "darwin" else
+                   "Install the system's CA certificates (the ca-certificates package).")
+            raise Failure("certificates", "GitHub's certificate could not be checked (%s)." %
+                          e.reason.verify_message, fix)
         raise Failure("network", "GitHub could not be reached (%s)." % e.reason,
                       "Check the network connection.")
     except OSError as e:

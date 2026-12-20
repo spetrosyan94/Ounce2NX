@@ -1,14 +1,15 @@
-# The prebuilt tools and the AppImage for a release (docs/gui.md, "Prebuilt
-# tools" and "AppImage").
+# The prebuilt tools, the AppImage and the macOS app for a release
+# (docs/gui.md, "Prebuilt tools", "AppImage" and "macOS app").
 #
 # Runs for a pushed tag v*, and by hand (Actions > release > Run workflow).
 # Pushes to branches start nothing. The results go up as workflow
 # artifacts; only a tag's run makes a release, and that one is a DRAFT:
 # nothing is public until someone publishes it.
 #
-# Linux only (Windows runs the AppImage in WSL2: docs/gui.md, "AppImage").
-# The Linux tools are built on Ubuntu 22.04, the oldest system they are for
-# (scripts/build-toolkit.py checks it).
+# Linux and macOS (Windows runs the AppImage in WSL2: docs/gui.md,
+# "AppImage"). The Linux tools are built on Ubuntu 22.04, the oldest system
+# they are for; the macOS ones for macOS 12 on Apple silicon
+# (scripts/build-toolkit.py checks both).
 name: release
 
 on:
@@ -148,10 +149,80 @@ jobs:
           path: out/Ounce2NX-x86_64.AppImage
           if-no-files-found: error
 
+  macos:
+    # The macOS tools: the runtime and the settings app from the switch job,
+    # the rest built here. devkitPro's npdmtool and nacptool for macOS from
+    # its installer.
+    needs: switch
+    # Any Apple silicon runner: build-toolkit.py checks the oldest macOS
+    # the tools run on, whatever the runner's own is.
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+      - name: Host tools
+        run: |
+          brew install ninja bison
+          # No jemalloc: the toolkit's uam may link only the system's libraries.
+          if brew list jemalloc >/dev/null 2>&1; then brew uninstall --ignore-dependencies jemalloc; fi
+          curl -fsSL -o dkp.pkg https://github.com/devkitPro/pacman/releases/download/v6.0.2/devkitpro-pacman-installer.pkg
+          sudo installer -pkg dkp.pkg -target /
+          sudo dkp-pacman -S --needed --noconfirm switch-tools
+      - uses: actions/download-artifact@v8
+        with:
+          name: switch
+          path: .
+      - name: Build
+        run: |
+          # The switch job's npdmtool and nacptool are Linux's.
+          cp /opt/devkitpro/tools/bin/npdmtool /opt/devkitpro/tools/bin/nacptool external/bin/
+          ./scripts/build-hacbrewpack.sh
+          # The translator with the .NET runtime beside it: users need no .NET.
+          O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
+          # The settings app's licence texts come from borealis's checkout.
+          ./scripts/fetch-borealis.sh
+          python3 scripts/build-toolkit.py --out dist
+      - name: Check the translator of the toolkit
+        run: external/xlate/o2n_xlate selftest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: toolkit-macos-arm64
+          path: dist/
+          if-no-files-found: error
+
+  macapp:
+    # The macOS app with its Python and the toolkit of this commit, then
+    # checked with nothing of Homebrew's on the PATH. (GitHub's macOS
+    # runners can take long to come free: a job that got none can be run
+    # again on its own, Re-run failed jobs.)
+    needs: macos
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Host tools
+        run: brew install ninja
+      - uses: actions/download-artifact@v8
+        with:
+          name: toolkit-macos-arm64
+          path: dist
+      - name: Build
+        run: ./scripts/build-macapp.sh --toolkit dist --out out
+      - name: Test
+        run: ./scripts/test-macapp.sh out/Ounce2NX-macos-arm64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macapp-macos-arm64
+          path: out/Ounce2NX-macos-arm64.zip
+          if-no-files-found: error
+
   release:
     # Only for a tag, and only as a draft.
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [linux, appimage]
+    needs: [linux, appimage, macos, macapp]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
@@ -171,6 +242,10 @@ jobs:
         with:
           name: appimage-linux-x86_64
           path: appimage
+      - uses: actions/download-artifact@v8
+        with:
+          name: macapp-macos-arm64
+          path: macapp
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -178,6 +253,7 @@ jobs:
           mkdir dist
           cp parts/*.zip dist/
           cp appimage/*.AppImage dist/
+          cp macapp/*.zip dist/
           # The sums of exactly these files (each system's job wrote its own).
           (cd dist && sha256sum *.zip *.AppImage > SHA256SUMS)
           # The version's list in CHANGELOG.md; without one, no release.

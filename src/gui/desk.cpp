@@ -141,9 +141,6 @@ brls::Point logical(int x, int y)
 {
     // The same as borealis's mouse position.
     float sf = Application::getPlatform()->getVideoContext()->getScaleFactor();
-#ifdef __APPLE__
-    sf = 1.0f;
-#endif
     return { x * sf / Application::windowScale, y * sf / Application::windowScale };
 }
 
@@ -411,8 +408,10 @@ void install()
         g_mono = g_regular;
     }
     NVGcontext* vg = Application::getNVGContext();
-    if (Application::getFont(brls::FONT_CHINESE_SIMPLIFIED) < 0 &&
-        Application::getFont(brls::FONT_KOREAN_REGULAR) < 0) {
+    // No Chinese system font from borealis: a CJK one of the system's. (On
+    // macOS borealis loads a Korean one, whose Hanja lack many Japanese and
+    // Chinese characters: this one goes after it.)
+    if (Application::getFont(brls::FONT_CHINESE_SIMPLIFIED) < 0) {
         std::string cjk = systemCjkFont();
         if (!cjk.empty() && Application::loadFontFromFile("o2n-cjk", cjk)) {
             nvgAddFallbackFontId(vg, g_regular, Application::getFont("o2n-cjk"));
@@ -1267,6 +1266,8 @@ bool TextField::handleKey(const SDL_Event& e)
     SDL_Keycode k = e.key.keysym.sym;
     bool cmd      = (e.key.keysym.mod & (KMOD_CTRL | KMOD_GUI)) != 0;
     bool shift    = (e.key.keysym.mod & KMOD_SHIFT) != 0;
+    // Command with the arrows and Backspace: to the start or end (macOS).
+    bool line     = (e.key.keysym.mod & KMOD_GUI) != 0;
     g_blink       = now();
     auto eraseAll = [this] {
         value.clear();
@@ -1294,6 +1295,9 @@ bool TextField::handleKey(const SDL_Event& e)
     case SDLK_BACKSPACE:
         if (selectAll) {
             eraseAll();
+        } else if (line) {
+            value.erase(0, caret);
+            caret = 0;
         } else if (caret > 0) {
             size_t p = prevCp(value, caret);
             value.erase(p, caret - p);
@@ -1308,11 +1312,11 @@ bool TextField::handleKey(const SDL_Event& e)
         }
         return true;
     case SDLK_LEFT:
-        caret     = selectAll ? 0 : prevCp(value, caret);
+        caret     = selectAll || line ? 0 : prevCp(value, caret);
         selectAll = false;
         return true;
     case SDLK_RIGHT:
-        caret     = selectAll ? value.size() : nextCp(value, caret);
+        caret     = selectAll || line ? value.size() : nextCp(value, caret);
         selectAll = false;
         return true;
     case SDLK_HOME:

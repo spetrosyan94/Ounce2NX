@@ -25,7 +25,7 @@ The desktop app shows experimental games. To hide them, set
   file
 - Optional: your own dumps of the game's DLC
 - Your console's keys (`prod.keys`)
-- A PC with Linux, or Windows with WSL2
+- A PC with Linux, Windows with WSL2, or a Mac (built from source)
 - A way to copy files to the SD card: an FTP app on the Switch, USB, or a
   card reader
 - ffmpeg, if you want to re-encode a game's movies
@@ -69,6 +69,19 @@ Run the AppImage in WSL2 with Ubuntu.
 - Keep your dump in the Linux file system, for example in your home folder.
   Reading from `/mnt/c` is slow.
 - USB copying is tested on Linux, not in WSL2.
+
+## macOS
+
+Download `Ounce2NX-macos-arm64.zip` from [Releases](../../releases) (Apple
+silicon, macOS 12 or newer), unzip it and move `Ounce2NX.app` to
+Applications. The app is not signed by a registered developer: macOS
+refuses it at its first start; allow it in System Settings, **Privacy &
+Security**, **Open Anyway**. Then follow the steps above.
+
+- Movie re-encoding needs ffmpeg: `brew install ffmpeg`
+- Copy to the console over FTP, over USB from hekate (Tools, USB Tools, SD
+  Card), or with a card reader.
+- To build it from source instead: [docs/building.md](docs/building.md#macos).
 
 ## Building from source
 

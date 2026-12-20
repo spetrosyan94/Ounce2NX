@@ -332,8 +332,14 @@ bool Process::start(const std::vector<std::string>& argv, const EnvList& env, st
     }
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
-    // Its own process group, so stop() reaches what it starts.
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    // Its own process group, so stop() reaches what it starts. macOS also
+    // closes everything but 0, 1 and 2 in the child, such as a pipe another
+    // part of the app opened without close-on-exec.
+    short flags = POSIX_SPAWN_SETPGROUP;
+#ifdef __APPLE__
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+    posix_spawnattr_setflags(&attr, flags);
     posix_spawnattr_setpgroup(&attr, 0);
     pid_t child = -1;
     int rc = posix_spawnp(&child, args[0], &fa, &attr, args.data(), envp.data());

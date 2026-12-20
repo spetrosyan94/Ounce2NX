@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Builds the desktop app (src/gui) into build/gui/: ounce2nx-gui and its
 # resources folder. Needs cmake, ninja, a C++17 compiler and SDL2 (Linux:
-# the system's). ASAN=1 builds it with AddressSanitizer for checks.
+# the system's; elsewhere borealis's own, a submodule fetched here). ASAN=1
+# builds it with AddressSanitizer for checks.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 "$ROOT/scripts/fetch-borealis.sh" >/dev/null
+if [ "$(uname -s)" != Linux ]; then
+    # borealis's own SDL2 (src/gui/CMakeLists.txt), at the commit it names.
+    git -C external/borealis submodule update --init --depth 1 library/lib/extern/SDL
+fi
 "$ROOT/scripts/fetch-pfd.sh" >/dev/null
 "$ROOT/scripts/fetch-fonts.sh" >/dev/null
 out=build/gui
@@ -23,4 +28,8 @@ if [ ! -f "$out/build.ninja" ]; then
     fi
 fi
 ninja -C "$out" ounce2nx-gui
-echo "build-gui: $out/ounce2nx-gui"
+if [ "$(uname -s)" = Darwin ]; then
+    echo "build-gui: $out/Ounce2NX.app"
+else
+    echo "build-gui: $out/ounce2nx-gui"
+fi

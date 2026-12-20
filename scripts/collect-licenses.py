@@ -14,6 +14,7 @@ usage: scripts/collect-licenses.py PART... --out DIR [--gui-build DIR]
   appimage   what the AppImage adds: SDL2 built into the app (--gui-build:
              the app's build folder, for SDL2's Wayland code), Python and
              the AppImage runtime
+  macapp     what the macOS app adds: SDL2 built into the app, and Python
 
 Fails when a text is missing. --check-runtime-map fails when the runtime's
 link map holds a library this table does not list.
@@ -40,7 +41,7 @@ PY_SITE = "python/lib/python3.12/site-packages/"
 # checkout's commit, "pacman:PKG" devkitPro's package, "newlib" the
 # toolchain's newlib.
 PARTS = [
-    ("Ounce2NX", "git:.", "MIT", "", ("settings", "runtime", "tools", "gui", "appimage"),
+    ("Ounce2NX", "git:.", "MIT", "", ("settings", "runtime", "tools", "gui", "appimage", "macapp"),
      {"Ounce2NX.txt": "LICENSE"}, ""),
 
     # --- the settings app and the desktop app: borealis and what it carries
@@ -150,27 +151,27 @@ PARTS = [
      {"dotnet.txt": "external/xlate/licenses/dotnet-LICENSE.txt",
       "dotnet-ThirdPartyNotices.txt": "external/xlate/licenses/dotnet-ThirdPartyNotices.txt"}, ""),
 
-    # --- the AppImage: SDL2 built into the app
-    ("SDL2", "git:" + SDL, "Zlib", "https://github.com/libsdl-org/SDL", ("appimage",),
+    # --- the AppImage and the macOS app: SDL2 built into the app
+    ("SDL2", "git:" + SDL, "Zlib", "https://github.com/libsdl-org/SDL", ("appimage", "macapp"),
      {"SDL2.txt": SDL + "LICENSE.txt"}, ""),
     ("HIDAPI (inside SDL2)", "SDL2's copy", "BSD-3-Clause (one of its three licences)",
-     "https://github.com/libusb/hidapi", ("appimage",),
+     "https://github.com/libusb/hidapi", ("appimage", "macapp"),
      {"SDL2-hidapi.txt": SDL + "src/hidapi/LICENSE.txt",
       "SDL2-hidapi-bsd.txt": SDL + "src/hidapi/LICENSE-bsd.txt"}, ""),
     ("SDL2's math functions (Sun Microsystems' fdlibm)", "SDL2's copy", "fdlibm's notice", "",
-     ("appimage",), {"SDL2-libm.txt": LIC + "SDL2-libm.txt"}, ""),
+     ("appimage", "macapp"), {"SDL2-libm.txt": LIC + "SDL2-libm.txt"}, ""),
     ("yuv2rgb (inside SDL2)", "SDL2's copy", "BSD-3-Clause", "https://github.com/descampsa/yuv2rgb",
-     ("appimage",), {"SDL2-yuv2rgb.txt": SDL + "src/video/yuv2rgb/LICENSE"}, ""),
-    ("SDL2's qsort (Gareth McCaughan)", "SDL2's copy", "Zlib", "", ("appimage",),
+     ("appimage", "macapp"), {"SDL2-yuv2rgb.txt": SDL + "src/video/yuv2rgb/LICENSE"}, ""),
+    ("SDL2's qsort (Gareth McCaughan)", "SDL2's copy", "Zlib", "", ("appimage", "macapp"),
      {"SDL2-qsort.txt": LIC + "SDL2-qsort.txt"}, ""),
-    ("dlmalloc (inside SDL2)", "2.8.3", "public domain", "", ("appimage",), {},
+    ("dlmalloc (inside SDL2)", "2.8.3", "public domain", "", ("appimage", "macapp"), {},
      "Doug Lea released it to the public domain."),
     ("Wayland protocol code (generated into SDL2)", "SDL2's copies", "MIT", "https://gitlab.freedesktop.org/wayland",
      ("appimage",), {"SDL2-wayland-protocols.txt": "{wayland}"}, ""),
 
-    # --- the AppImage: Python
+    # --- the AppImage and the macOS app: Python
     ("Python", "3.12.16 (python-build-standalone 20261026)", "PSF-2.0",
-     "https://github.com/astral-sh/python-build-standalone", ("appimage",),
+     "https://github.com/astral-sh/python-build-standalone", ("appimage", "macapp"),
      {"python/LICENSE.cpython.txt": LIC + "python/LICENSE.cpython.txt"},
      "Without its dbm and tkinter modules (and Tcl/Tk)."),
     ("The libraries built into Python: bzip2, expat, libedit, libffi, liblzma, libuuid, mpdecimal, "
@@ -179,13 +180,23 @@ PARTS = [
      {"python/LICENSE.%s.txt" % n: LIC + "python/LICENSE.%s.txt" % n
       for n in ("bzip2", "expat", "libedit", "libffi", "liblzma", "libuuid", "mpdecimal", "ncurses",
                 "openssl-3", "sqlite", "zlib", "zlib-ng")}, ""),
-    ("pip", "Python's", "MIT, and the notices of its parts", "https://github.com/pypa/pip", ("appimage",),
+    # The macOS build links the system's libedit, ncurses and zlib instead
+    # (its PYTHON.json, build_info).
+    ("The libraries built into Python: bzip2, expat, libffi, liblzma, libuuid, mpdecimal, "
+     "OpenSSL 3, SQLite", "python-build-standalone 20261026's", "see the texts",
+     "https://github.com/astral-sh/python-build-standalone", ("macapp",),
+     {"python/LICENSE.%s.txt" % n: LIC + "python/LICENSE.%s.txt" % n
+      for n in ("bzip2", "expat", "libffi", "liblzma", "libuuid", "mpdecimal", "openssl-3",
+                "sqlite")}, ""),
+    ("pip", "Python's", "MIT, and the notices of its parts", "https://github.com/pypa/pip",
+     ("appimage", "macapp"),
      {}, "Its texts: " + PY_SITE + "pip-*.dist-info/licenses in the bundled Python."),
     ("lz4 for Python, with the LZ4 library", "4.4.5", "BSD-3-Clause (the module), BSD-2-Clause (LZ4)",
-     "https://github.com/python-lz4/python-lz4", ("appimage",), {"lz4-library.txt": LIC + "lz4-library.txt"},
+     "https://github.com/python-lz4/python-lz4", ("appimage", "macapp"),
+     {"lz4-library.txt": LIC + "lz4-library.txt"},
      "The module's text: " + PY_SITE + "lz4-4.4.5.dist-info/licenses in the bundled Python."),
     ("backports.zstd, with Zstandard", "1.8.1", "PSF-2.0, BSD-3-Clause (Zstandard)",
-     "https://github.com/rogdham/backports.zstd", ("appimage",), {},
+     "https://github.com/rogdham/backports.zstd", ("appimage", "macapp"), {},
      "Its texts: " + PY_SITE + "backports_zstd-1.8.1.dist-info/licenses in the bundled Python."),
 
     # --- the AppImage runtime (the program in front of the AppImage)
@@ -204,7 +215,7 @@ PARTS = [
      {"zlib.txt": LIC + "zlib.txt"}, ""),
 ]
 
-BUILDS = ("settings", "runtime", "tools", "gui", "appimage")
+BUILDS = ("settings", "runtime", "tools", "gui", "appimage", "macapp")
 
 # The libraries the runtime links (app/build/game/o2n-game.map): each one a
 # part above.

@@ -53,16 +53,15 @@ if [ ! -f "$ROOT/.env" ]; then
     echo "  created .env from .env.example; edit O2N_KEYS and O2N_FTP_HOST"
 fi
 
-if [ "$(uname -s)" = "Linux" ]; then
-    "$ROOT/scripts/build-hacbrewpack.sh" || \
-        echo "  warning: hacBrewPack was not built; 'make game' will not work" >&2
-fi
+"$ROOT/scripts/build-hacbrewpack.sh" || \
+    echo "  warning: hacBrewPack was not built; 'make game' will not work" >&2
 
 # The shader tools (make shader-tools) are optional: only building a shader
 # pack needs them. Ounce2NX's uam among them is built below, before the
-# runtime, when meson, ninja, bison and flex are there.
+# runtime, when ninja, bison and flex are there (meson too, or Python's venv
+# for one of its own).
 missing=""
-for tool in dotnet meson ninja bison flex; do
+for tool in dotnet ninja bison flex; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
 done
 if [ -n "$missing" ]; then

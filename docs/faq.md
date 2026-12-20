@@ -54,6 +54,13 @@ from the home screen as its own title.
 
 In WSL2 with Ubuntu: see the [README](../README.md#windows-wsl2).
 
+### Does it run on macOS?
+
+On macOS 12 or newer with Apple silicon: see the
+[README](../README.md#macos). It can also be built from source
+([building.md](building.md#macos)). Copies to the console go over FTP, over
+USB from hekate (USB mass storage), or a card reader.
+
 ### How do I report a problem?
 
 Logs are on by default. If **Log detail** in the game's

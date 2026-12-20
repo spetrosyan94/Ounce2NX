@@ -22,7 +22,18 @@ if(PLATFORM_SWITCH)
     set(USE_DEKO3D ON CACHE BOOL "Using deko3d instead of OpenGL." FORCE)
 else()
     set(USE_SDL2 ON CACHE BOOL "using sdl2" FORCE)
-    set(USE_SYSTEM_SDL2 ON CACHE BOOL "system SDL2" FORCE)
+    # The system's SDL2 on Linux; borealis's own copy elsewhere (fetched by
+    # scripts/build-settings.sh desktop).
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+        set(USE_SYSTEM_SDL2 ON CACHE BOOL "system SDL2" FORCE)
+    else()
+        set(USE_SYSTEM_SDL2 OFF CACHE BOOL "system SDL2" FORCE)
+    endif()
+    # macOS: an explicit oldest version. borealis links CoreWLAN (which its
+    # desktop code uses) only when one is set.
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "oldest macOS")
+    endif()
 endif()
 set(USE_SYSTEM_FMT OFF CACHE BOOL "")
 set(USE_SYSTEM_TINYXML2 OFF CACHE BOOL "")

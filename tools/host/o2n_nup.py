@@ -52,6 +52,7 @@ import shutil
 import struct
 import sys
 import time
+import unicodedata
 
 try:
     from compression import zstd
@@ -276,11 +277,20 @@ class Nup:
                 if (not nm or nm in (b".", b"..") or b"/" in nm or b"\\" in nm or
                         b"\0" in nm):
                     raise Error("bad_nup", "%r in folder %r is not a plain name" % (nm, dname))
-                key = nm.lower() if fold else nm
+                if sys.platform == "darwin":
+                    # APFS also folds case outside ASCII (Ä/ä, ß/ss) and takes é as
+                    # one character and as e plus an accent for the same name:
+                    # Unicode's canonical caseless match.
+                    key = unicodedata.normalize("NFD", unicodedata.normalize(
+                        "NFD", nm.decode("utf-8", "surrogateescape")).casefold())
+                else:
+                    key = nm.lower() if fold else nm
                 if key in seen:
                     raise Error("bad_nup", "folder %r holds %r twice%s" %
-                                (dname, nm, " (as names that differ only in case, which "
-                                 "this system's files do not tell apart)" if fold else ""))
+                                (dname, nm, " (as names that differ only in case%s, which "
+                                 "this system's files do not tell apart)" % (
+                                     " or Unicode form" if sys.platform == "darwin" else "")
+                                 if fold else ""))
                 seen.add(key)
                 if s < self.ndirs:
                     if parent[s] != -1 or s == d:

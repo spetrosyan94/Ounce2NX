@@ -7,7 +7,8 @@ Every command works every way (scripts/o2n_card.py):
   ftp            the console's FTP app (for example ftpd); the default
   usb            the console's USB file transfer app (MTP), with gio (glib2,
                  gvfs-mtp): faster for big files. Any gio URI (mtp://...,
-                 file:///...) works the same way.
+                 file:///...) works the same way. On macOS: the SD card from
+                 hekate's USB mass storage, found among the mounted drives.
   <card folder>  the SD card mounted on this computer (a card reader)
 O2N_VIA sets the way when --via is not given. Writes are confined to
 /switch/ounce2nx/; nothing else on the card is touched. Every file goes to
@@ -246,6 +247,10 @@ def tree_units(src, skip=()):
     smallest first. Files named in skip are left out."""
     units = []
     for dirpath, dirs, names in os.walk(src):
+        if sys.platform == "darwin":
+            # What macOS leaves in a dump on a FAT or exFAT drive (.DS_Store,
+            # ._name: files) is not the game's; other systems do not write them.
+            names = [n for n in names if not o2n_card.mac_litter(n)]
         dirs.sort()
         names = [n for n in names if n not in skip]
         for n in sorted(names + dirs):
@@ -1711,8 +1716,17 @@ def read_romfs_hide(path, prof):
         if romfs is None:
             romfs = os.path.join(os.path.dirname(os.path.normpath(local_path(prof, "exefs"))),
                                  "romfs")
-        if not os.path.exists(os.path.join(romfs, v)):
-            die("%s: romfs_hide %s is not in %s" % (at, v, romfs))
+        # Each part as listed, not os.path.exists: that ignores case on macOS
+        # and Windows, the console does not.
+        here = romfs
+        for c in parts:
+            try:
+                names = os.listdir(here)
+            except OSError:
+                names = []
+            if c not in names:
+                die("%s: romfs_hide %s is not in %s" % (at, v, romfs))
+            here = os.path.join(here, c)
         out.append(v)
     if len(out) > ROMFS_HIDE_MAX:
         die("%s has %d romfs_hide lines; the runtime takes at most %d" %
@@ -2722,7 +2736,7 @@ def pull_modules(card, profile, dest=None):
     dest = dest if dest is not None else os.path.join(
         os.path.dirname(os.path.normpath(local_path(prof, "exefs"))), MODULE_DIR)
     src = "%s/games/%s/%s" % (ROOT, prof["folder"], MODULE_DIR)
-    names = [n for n in card.list(src) if n.endswith(".nro")]
+    names = [n for n in card.list(src) if n.endswith(".nro") and not o2n_card.mac_litter(n)]
     if not names:
         die("no modules in %s: the runtime saves each module the game loads with nn::ro "
             "there when the game starts; start it once on the console, then run this again "

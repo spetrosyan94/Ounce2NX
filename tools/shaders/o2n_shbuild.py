@@ -1279,7 +1279,19 @@ def compile_memory(size):
 
 
 def free_memory():
-    """MemAvailable in bytes, or 0 when unknown."""
+    """MemAvailable in bytes, or 0 when unknown. macOS has no /proc: there it is
+    vm_stat's free, inactive, speculative and purgeable pages, the ones the
+    system hands out without swapping."""
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True,
+                                 timeout=10).stdout
+            page = int(re.search(r"page size of (\d+) bytes", out).group(1))
+            pages = dict(re.findall(r'^"?Pages (free|inactive|speculative|purgeable)"?:\s+(\d+)',
+                                    out, re.M))
+            return page * sum(int(n) for n in pages.values())
+        except (OSError, subprocess.SubprocessError, AttributeError, ValueError):
+            return 0
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -1706,6 +1718,19 @@ def norm(msg):
 
 
 def main():
+    # A build reads from every extraction part with wanted shaders, all open
+    # at once (make_jobs, write_inputs), one part per RomFS file with any: more
+    # than the 256 files macOS allows by default. The hard limit can be
+    # unlimited there while setrlimit refuses more than kern.maxfilesperproc,
+    # hence the cap.
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 10240 if hard == resource.RLIM_INFINITY else min(hard, 10240)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ImportError, ValueError, OSError):
+        pass  # Windows has no resource module; a refused raise keeps the limit
     opts = Opts(sys.argv[1:])
     for sub in ("glsl", "dksh", "comp"):
         os.makedirs(os.path.join(opts.work, sub), exist_ok=True)

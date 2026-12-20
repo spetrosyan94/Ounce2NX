@@ -30,6 +30,10 @@ switch)
     ;;
 desktop)
     out=build/settings-desktop
+    if [ "$(uname -s)" != Linux ]; then
+        # borealis's own SDL2 (src/settings/CMakeLists.txt).
+        git -C external/borealis submodule update --init --depth 1 library/lib/extern/SDL
+    fi
     if [ ! -f "$out/build.ninja" ]; then
         asan="-fsanitize=address -fno-omit-frame-pointer"
         cmake -S src/settings -B "$out" -G Ninja -DPLATFORM_DESKTOP=ON -DCMAKE_BUILD_TYPE=Debug \

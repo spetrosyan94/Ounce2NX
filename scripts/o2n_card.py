@@ -6,7 +6,10 @@
                  (GLib's file tool; gvfs-mtp); the first MTP storage that has
                  switch/ounce2nx, or on a card Ounce2NX never reached, the one
                  storage with a switch folder. Any other gio URI (mtp://...,
-                 file:///...) works the same way.
+                 file:///...) works the same way. On macOS (no gvfs) the card
+                 itself over USB instead: hekate's USB mass storage (Tools,
+                 USB Tools, SD Card), found among the mounted volumes as
+                 pick_storage picks a storage.
   <card folder>  the card itself, mounted on this computer (a card reader)
 
 Paths are the card's, from its root (/switch/ounce2nx/...). Every way lists,
@@ -24,6 +27,7 @@ import os
 import posixpath
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from ftplib import FTP, error_perm, error_temp
@@ -65,6 +69,28 @@ def sample_offsets(size):
     return [(k * step, SAMPLE) for k in range(8)]
 
 
+def mac_litter(name):
+    """Whether a name is one macOS writes beside the files of a FAT or exFAT
+    drive: .DS_Store (Finder's view settings) or ._<name> (the AppleDouble
+    file holding <name>'s extended attributes)."""
+    return name == ".DS_Store" or name.startswith("._")
+
+
+def drop_apple_double(path):
+    """Deletes the ._<name> file beside path on macOS. macOS marks every file
+    and folder a process makes (com.apple.provenance), and FAT and exFAT keep
+    such marks in that file; on the console it is a stray entry (an NSP
+    installer, hbmenu). Once the file is written it stays away: reading it
+    makes none."""
+    if sys.platform != "darwin":
+        return
+    d, n = os.path.split(path)
+    try:
+        os.remove(os.path.join(d, "._" + n))
+    except OSError:
+        pass
+
+
 def copy_range(src, base, size, dst, progress=None):
     """size bytes of the file src from base into a new file dst."""
     with open(src, "rb") as f, open(dst, "wb") as o:
@@ -79,7 +105,17 @@ def copy_range(src, base, size, dst, progress=None):
             if progress:
                 progress(len(b))
         o.flush()
-        os.fsync(o.fileno())
+        if sys.platform == "darwin":
+            # macOS fsync leaves the data in the drive's cache; a card pulled
+            # out right after the copy could lose it. F_FULLFSYNC writes it
+            # through (some drives refuse it: fsync then).
+            import fcntl
+            try:
+                fcntl.fcntl(o.fileno(), fcntl.F_FULLFSYNC)
+            except OSError:
+                os.fsync(o.fileno())
+        else:
+            os.fsync(o.fileno())
 
 
 class Progress:
@@ -431,8 +467,10 @@ class LocalCard(Card):
         return os.path.join(self.root, *path.strip("/").split("/"))
 
     def list(self, path):
+        # Without what macOS leaves on a card it writes to (.DS_Store, ._name
+        # AppleDouble files); nothing of Ounce2NX or the console is named so.
         try:
-            return sorted(os.listdir(self.at(path)))
+            return sorted(n for n in os.listdir(self.at(path)) if not mac_litter(n))
         except OSError:
             return []
 
@@ -459,17 +497,34 @@ class LocalCard(Card):
         return os.path.isdir(p) and not os.path.islink(p)
 
     def rmdir(self, path):
+        # A folder empty by list() may still hold macOS's files: they go with it.
+        p = self.at(owned(path))
         try:
-            os.rmdir(self.at(owned(path)))
+            names = os.listdir(p)
+            if all(mac_litter(n) for n in names):
+                for n in names:
+                    os.remove(os.path.join(p, n))
+            os.rmdir(p)
             return True
         except OSError:
             return False
 
     def mkdirs(self, path):
-        os.makedirs(self.at(owned(path)), exist_ok=True)
+        p = self.at(owned(path))
+        made = []
+        while not os.path.isdir(p):
+            made.append(p)
+            up = os.path.dirname(p)
+            if up == p:
+                break
+            p = up
+        os.makedirs(self.at(path), exist_ok=True)
+        for d in made:
+            drop_apple_double(d)
 
     def rename(self, src, dst):
         os.replace(self.at(owned(src)), self.at(owned(dst)))
+        drop_apple_double(self.at(dst))  # renamed along with the file
 
     def holds(self, local, base, size, path, full):
         ranges = [(0, size)] if full else sample_offsets(size)
@@ -479,6 +534,7 @@ class LocalCard(Card):
 
     def send(self, local, base, size, part, progress):
         copy_range(local, base, size, self.at(owned(part)), progress)
+        drop_apple_double(self.at(part))
         return 0
 
 
@@ -667,6 +723,28 @@ def ftp_connect():
     return ftp
 
 
+def ums_card(volumes="/Volumes"):
+    """macOS: the folder of the console's SD card mounted over USB (hekate's
+    USB mass storage) or a card reader: the mounted volume pick_storage
+    picks."""
+    try:
+        names = sorted(os.listdir(volumes))
+    except OSError:
+        names = []
+    roots = [p for p in (os.path.join(volumes, n) for n in names) if os.path.ismount(p)]
+    # Two cards (or a mounted backup) must never silently select the first.
+    if sum(os.path.isdir(r + ROOT) for r in roots) > 1:
+        raise CardError("multiple Ounce2NX cards mounted: choose the SD card folder explicitly")
+    found = pick_storage(roots, os.path.isdir)
+    if found:
+        return found
+    if not any(os.path.isdir(r + "/switch") for r in roots):
+        raise CardError("no SD card found over USB: in hekate on the console, start Tools, "
+                        "USB Tools, SD Card, and plug the cable in")
+    raise CardError("several mounted drives have a switch folder and none has "
+                    "switch/ounce2nx: choose the SD card's folder instead")
+
+
 def open_card(via, tmpdir=None):
     """The card the way via names: 'ftp' (or empty), 'usb' (or 'mtp'), a gio
     URI, or the folder of a mounted card."""
@@ -675,6 +753,8 @@ def open_card(via, tmpdir=None):
     if via == "ftp":
         return FtpCard(ftp_connect)
     if via in ("usb", "mtp"):
+        if sys.platform == "darwin":
+            return LocalCard(ums_card())
         return GioCard(mtp_card(), tmpdir)
     if "://" in via:
         return GioCard(via, tmpdir)

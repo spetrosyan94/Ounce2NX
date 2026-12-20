@@ -30,6 +30,11 @@ const std::vector<Way>& ways()
         { "usb", "USB cable",
           "Start a USB file transfer app (MTP) on the console and plug the cable in. Needs gio "
           "(glib2 and gvfs-mtp)." },
+#elif defined(__APPLE__)
+        { "usb", "USB cable",
+          "In hekate on the console, start Tools, USB Tools, SD Card, and plug the cable in: "
+          "the card shows up on this Mac and is found by itself. Eject it before you leave "
+          "hekate." },
 #endif
         { "folder", "SD card folder",
           "The SD card in a card reader, or any folder that stands in for it." },

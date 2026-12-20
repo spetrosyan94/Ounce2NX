@@ -46,7 +46,10 @@ for f in "${files[@]}"; do
         games/*.jpg|games/*.jpeg|games/*.png|games/*.bmp|games/*.webp)
             fail "game art is tracked: $f" ;;
     esac
-    size=$(stat -c %s "$ROOT/$f" 2>/dev/null || echo 0)
+    size=0
+    if [ -f "$ROOT/$f" ]; then
+        size=$(($(wc -c < "$ROOT/$f")))
+    fi
     if [ "$size" -gt 4194304 ]; then
         fail "file larger than 4 MiB: $f ($size bytes)"
     fi
@@ -85,8 +88,9 @@ fi
 for prof in "$ROOT"/games/*/profile.ini; do
     [ -f "$prof" ] || continue
     while IFS= read -r id; do
-        # Either case: a hex letter matches as [aA].
-        title_patterns+=("$(printf '%s' "$id" | tr 'A-F' 'a-f' | sed -E 's/([a-f])/[\1\U\1]/g')")
+        # Either case: a hex letter matches as [aA]. (BSD sed has no \U.)
+        title_patterns+=("$(printf '%s' "$id" | tr 'A-F' 'a-f' |
+            sed -e 's/a/[aA]/g;s/b/[bB]/g;s/c/[cC]/g;s/d/[dD]/g;s/e/[eE]/g;s/f/[fF]/g')")
     done < <(sed -nE 's/^[[:space:]]*title_id[[:space:]]*=[[:space:]]*(0[xX])?([0-9A-Fa-f]{16}).*/\2/p' "$prof")
 done
 
@@ -123,7 +127,7 @@ check_patterns() { # <message> <pattern file> <files...>
                 fail "$what '$p' in $f"
             fi
         done < "$pf"
-    done < <(cd "$ROOT" && printf '%s\0' "$@" | xargs -0 grep -IlZE -f "$pf" -- || true)
+    done < <(cd "$ROOT" && printf '%s\0' "$@" | xargs -0 grep -IlE --null -f "$pf" -- || true)
 }
 printf '%s\n' "${patterns[@]}" > "$TMP/path"
 : > "$TMP/title"

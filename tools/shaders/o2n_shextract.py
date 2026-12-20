@@ -1257,6 +1257,12 @@ MODULE_DIR = "modules"  # include/o2n/config.h O2N_MODULE_DIR
 DUMP_TOOL_FILES = (".listing",)  # no game files (tools/host/o2n_nup.py ARTIFACTS)
 
 
+def mac_litter(name):
+    """Whether a name is one macOS writes beside the files of a FAT or exFAT
+    drive: .DS_Store or ._<name> (AppleDouble; scripts/o2n_card.py has the same)."""
+    return name == ".DS_Store" or name.startswith("._")
+
+
 def saved_modules(beside, given):
     """The .nro files of the modules folder next to a folder of the dump
     (its exefs or romfs) that are not given already (the same file by path).
@@ -1265,8 +1271,10 @@ def saved_modules(beside, given):
     if not os.path.isdir(d):
         return []
     have = {os.path.realpath(n) for n in given}
+    # A module's name is its build ID: a ._ name is macOS's, on any system.
     found = [os.path.join(d, n) for n in sorted(os.listdir(d))
-             if n.endswith(".nro") and os.path.realpath(os.path.join(d, n)) not in have]
+             if n.endswith(".nro") and not mac_litter(n) and
+             os.path.realpath(os.path.join(d, n)) not in have]
     if found:
         print("o2n_shextract: %d module(s) from %s" % (len(found), d), flush=True)
     return found
@@ -1297,11 +1305,13 @@ def main():
         sys.exit("o2n_shextract: no main in %s" % exefs)
     nros += saved_modules(exefs, nros)
     files = sorted((os.path.join(dp, f), "/" + os.path.relpath(os.path.join(dp, f), romfs))
-                   for dp, _, fs in os.walk(romfs) for f in fs)
+                   for dp, _, fs in os.walk(romfs) for f in fs
+                   if sys.platform != "darwin" or not mac_litter(f))
     for label, d in sorted(extra.items()):
         files += sorted((os.path.join(dp, f), "%s:/%s" % (label, os.path.relpath(
             os.path.join(dp, f), d).replace(os.sep, "/")))
-            for dp, _, fs in os.walk(d) for f in fs if f not in DUMP_TOOL_FILES)
+            for dp, _, fs in os.walk(d) for f in fs if f not in DUMP_TOOL_FILES
+            and (sys.platform != "darwin" or not mac_litter(f)))
     # The indexes of LINKDATA archives are read with their archive.
     indexes = {linkdata_index(p) for p, _ in files} - {None}
     jobs = [(main_nso, "main", None, 0)]

@@ -414,8 +414,7 @@ def total_memory():
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
                 return m.total
         elif sys.platform == "darwin":
-            r = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True)
-            return int(r.stdout.strip())
+            return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (OSError, ValueError, AttributeError):
         pass
     return None
@@ -432,11 +431,11 @@ FIX = {
     },
     "devkitpro": {
         "linux": "devkitPro pacman: devkitpro.org/wiki/Getting_Started, then "
-                 "'sudo dkp-pacman -S switch-dev deko3d uam'",
+                 "'sudo dkp-pacman -S switch-dev deko3d uam switch-glm'",
         "windows": "The devkitPro installer from devkitpro.org/wiki/Getting_Started "
                    "(select Switch development)",
         "macos": "devkitPro pacman: devkitpro.org/wiki/Getting_Started, then "
-                 "'sudo dkp-pacman -S switch-dev deko3d uam'",
+                 "'sudo dkp-pacman -S switch-dev deko3d uam switch-glm'",
     },
     # Shown on Setup, beside the Build Ounce2NX itself group.
     "runtime": {
@@ -458,6 +457,8 @@ FIX = {
     "hacbrewpack": {
         "linux": "Part of a release's prebuilt tools; or run scripts/build-hacbrewpack.sh "
                  "(needs git, make and a C compiler)",
+        "macos": "Run scripts/build-hacbrewpack.sh (needs git, make and a C compiler: "
+                 "Xcode's command line tools)",
         "any": "Part of a release's prebuilt tools; or build hacBrewPack and set "
                "O2N_HACBREWPACK to it",
     },
@@ -466,12 +467,15 @@ FIX = {
     },
     "shader_tools": {
         "any": "Part of a release's prebuilt tools; or build them with 'make shader-tools' "
-               "(needs meson, a C++ compiler, Python's mako and the .NET 10 SDK)",
+               "(needs a C++ compiler, bison 3, flex, ninja, meson with Python's mako or "
+               "Python's venv, and the .NET 10 SDK)",
+        "macos": "Build them with 'make shader-tools' (needs Xcode's command line tools and "
+                 "'brew install ninja bison dotnet@10')",
     },
     "dotnet": {
         "linux": "The .NET 10 runtime: your package manager, or dot.net",
         "windows": "The .NET 10 runtime from dot.net",
-        "macos": "The .NET 10 runtime from dot.net",
+        "macos": "'brew install dotnet@10', or the .NET 10 runtime from dot.net",
     },
     "shader_python": {
         "any": "Set it up: a Python of its own with the packages in "
@@ -495,7 +499,7 @@ FIX = {
     },
     "usb": {
         "linux": "Install glib2 and gvfs-mtp (gio) for copies over USB; FTP needs nothing",
-        "any": "USB copies work only on Linux so far; use FTP or a card reader",
+        "any": "USB copies work only on Linux and macOS so far; use FTP or a card reader",
     },
     "console": {
         "any": "Start an FTP app on the console (for example ftpd) and enter the address "
@@ -504,6 +508,8 @@ FIX = {
     # A card that cannot be reached over the other ways.
     "console_usb": {
         "any": "Start a USB file transfer app (MTP) on the console and plug the cable in",
+        "macos": "In hekate on the console, start Tools, USB Tools, SD Card, and plug the "
+                 "cable in",
     },
     "console_folder": {
         "any": "Choose the SD card in a card reader, or the folder that stands in for it",
@@ -658,10 +664,17 @@ def doctor_checks():
     ffmpeg, ffmpeg_why = ffmpeg_check()
     out.append(check("ffmpeg", "ffmpeg with VP9", ["movies"], not ffmpeg_why,
                      ffmpeg_why or ffmpeg, optional=True))
-    gio = which_any("gio") if platform_name() == "linux" else None
-    out.append(check("usb", "USB copies (gio)", ["usb"], bool(gio),
-                     gio or ("not found" if platform_name() == "linux" else
-                             "not available on this system"), optional=True))
+    if platform_name() == "macos":
+        # macOS reaches the card itself over USB (hekate's USB mass
+        # storage, scripts/o2n_card.py): nothing to install.
+        out.append(check("usb", "USB copies (hekate)", ["usb"], True,
+                         "the SD card over USB from hekate (USB mass storage)",
+                         optional=True))
+    else:
+        gio = which_any("gio") if platform_name() == "linux" else None
+        out.append(check("usb", "USB copies (gio)", ["usb"], bool(gio),
+                         gio or ("not found" if platform_name() == "linux" else
+                                 "not available on this system"), optional=True))
     via = (os.environ.get("O2N_VIA") or "ftp").strip()
     if via == "ftp":
         host = os.environ.get("O2N_FTP_HOST") or os.environ.get("O2N_DEVICE_IP")
@@ -1395,6 +1408,9 @@ def cmd_build_app(args):
     if os.name == "nt":
         raise Failure("not_supported", "The app builds Ounce2NX from source on Linux and macOS "
                       "only.", "Build it by hand (docs/building.md).")
+    if re.search(r"\s", REPO):
+        raise Failure("space_in_path", "make cannot build in a folder whose path has a space: "
+                      "%s." % REPO, "Move the checkout to a folder without one.")
     checks = {c["id"]: c for c in doctor_checks()}
     missing = [checks[i]["title"] for i in ("devkitpro", "make", "cmake", "ninja")
                if checks.get(i, {}).get("status") != "ok"]
@@ -2460,11 +2476,17 @@ def file_sum(path):
     return digest
 
 
+def is_module(name):
+    """A module the runtime saved: <build ID>.nro. ._<name> is the AppleDouble
+    file macOS writes beside it on a FAT or exFAT drive, on any system."""
+    return name.endswith(".nro") and not name.startswith("._")
+
+
 def code_stamp(exefs, mdir):
     """What a pack is made from, by content: the dump's code and the modules
     in `mdir`, wherever they are (a moved or extracted copy is the same)."""
     mods = sorted([n, file_sum(os.path.join(mdir, n))]
-                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if n.endswith(".nro"))
+                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if is_module(n))
     return {"main": file_sum(os.path.join(exefs, "main")),
             "npdm": file_sum(os.path.join(exefs, "main.npdm")), "modules": mods}
 
@@ -2480,7 +2502,7 @@ def place_stamp(info):
     dates."""
     exefs, _, mdir = dump_paths(info)
     mods = sorted([n] + (file_stamp(os.path.join(mdir, n)) or [])
-                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if n.endswith(".nro"))
+                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if is_module(n))
     return {"exefs": exefs, "main": file_stamp(os.path.join(exefs, "main")),
             "npdm": file_stamp(os.path.join(exefs, "main.npdm")), "modules": mods}
 
@@ -2523,7 +2545,7 @@ def carry_modules(old, new):
     ndir = os.path.join(os.path.dirname(new), "modules")
     if old == new or odir == ndir or not os.path.isdir(odir):
         return
-    names = sorted(n for n in os.listdir(odir) if n.endswith(".nro"))
+    names = sorted(n for n in os.listdir(odir) if is_module(n))
     missing = [n for n in names if not os.path.exists(os.path.join(ndir, n))]
     if not missing:
         return
@@ -2557,7 +2579,7 @@ def file_hash(path):
 
 def have_modules(info):
     _, _, mdir = dump_paths(info)
-    return os.path.isdir(mdir) and any(n.endswith(".nro") for n in os.listdir(mdir))
+    return os.path.isdir(mdir) and any(is_module(n) for n in os.listdir(mdir))
 
 
 def uam_changed(folder, built):
@@ -3121,6 +3143,18 @@ def cmd_job_run(args):
     lock = JobLock(d)
     if not lock.acquire():
         raise Failure("running", "The shader pack is being built already.")
+    awake = None
+    if sys.platform == "darwin":
+        # A build takes hours; a Mac left alone would sleep and stop it.
+        # caffeinate holds the system awake while this process lives (-w),
+        # and it is a child of this process, not the job's command itself:
+        # job-stop signals this process's group.
+        try:
+            awake = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
     try:
         log = os.path.join(d, JOB_LOG)
         write_job(folder, id=run_id, kind="shaders", state="running", pid=os.getpid(),
@@ -3218,6 +3252,9 @@ def cmd_job_run(args):
         raise
     finally:
         lock.release()
+        if awake:
+            awake.terminate()
+            awake.wait()
 
 
 def cmd_job_status(args):
@@ -4084,7 +4121,7 @@ def cmd_pull(args, via):
                    "ran and none appear: turn on the log in the settings app "
                    "(Troubleshooting), start the game again, then fetch the logs on the "
                    "Console page.")
-            if not any(n.endswith(".nro") for n in card.list(src)):
+            if not any(is_module(n) for n in card.list(src)):
                 raise Failure("no_modules_yet",
                               "The console has saved no modules for this game yet.", fix)
             count = sd.pull_modules(card, d)

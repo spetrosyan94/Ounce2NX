@@ -22,6 +22,9 @@ int main(int argc, char* argv[])
             brls::Logger::setLogLevel(brls::LogLevel::LOG_DEBUG);
         }
     }
+#ifdef __APPLE__
+    adoptLoginPath();
+#endif
     loadSettings();
     // O2N_GUI_REPO: a checkout for this run only (tests, screenshots).
     if (const char* r = std::getenv("O2N_GUI_REPO")) {

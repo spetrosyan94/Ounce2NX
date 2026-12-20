@@ -6,6 +6,7 @@
 #include "paths.hpp"
 
 #include <atomic>
+#include <filesystem>
 #include <thread>
 
 #ifdef _WIN32
@@ -48,6 +49,27 @@ void runPicker(const std::string& title, const std::string& start,
         brls::sync([done, path] { done(path); });
     }).detach();
 }
+
+// Where a picker opens. macOS's dialog (pfd runs osascript) starts only in
+// a folder that exists: a file there, or a folder that is gone, makes it
+// fail at once, as if cancelled. So the nearest folder that exists.
+std::string startIn(const std::string& start)
+{
+#ifdef __APPLE__
+    std::filesystem::path p(start);
+    std::error_code ec;
+    while (!p.empty() && !std::filesystem::is_directory(p, ec)) {
+        std::filesystem::path up = p.parent_path();
+        if (up == p) {
+            return "";
+        }
+        p = up;
+    }
+    return p.string();
+#else
+    return start;
+#endif
+}
 }
 
 bool pickersAvailable()
@@ -59,7 +81,8 @@ bool pickersAvailable()
 void pickFolder(const std::string& title, const std::string& start,
                 std::function<void(const std::string&)> done)
 {
-    runPicker(title, start, [title, start] { return pfd::select_folder(title, start).result(); },
+    runPicker(title, start,
+              [title, from = startIn(start)] { return pfd::select_folder(title, from).result(); },
               done);
 }
 
@@ -69,11 +92,11 @@ void pickFile(const std::string& title, const std::string& start,
 {
     runPicker(
         title, start,
-        [title, start, filters] {
+        [title, from = startIn(start), filters] {
             std::vector<std::string> f = filters;
             f.push_back("All files");
             f.push_back("*");
-            auto r = pfd::open_file(title, start, f, pfd::opt::none).result();
+            auto r = pfd::open_file(title, from, f, pfd::opt::none).result();
             return r.empty() ? std::string() : r[0];
         },
         done);

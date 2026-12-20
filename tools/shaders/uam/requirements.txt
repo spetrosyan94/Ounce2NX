@@ -1,0 +1,4 @@
+# meson and mako for uam's build (external/uam-venv), pinned. Only used where
+# the system's meson cannot import mako: scripts/build-shader-tools.sh.
+meson==1.12.1
+mako==1.4.3

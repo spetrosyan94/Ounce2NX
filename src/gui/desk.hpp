@@ -308,8 +308,9 @@ class Row : public Pressable
 };
 
 // A line of text edited in place: click it (or Enter on it) and type. Enter
-// or leaving it keeps the text, Escape restores the old one. Ctrl+A, Ctrl+C,
-// Ctrl+V, Home, End and the arrows work as everywhere.
+// or leaving it keeps the text, Escape restores the old one. Ctrl (or
+// Command) with A, C, X and V, Home, End and the arrows work as everywhere;
+// Command with the arrows or Backspace goes to the start or end.
 class TextField : public brls::View
 {
   public:
