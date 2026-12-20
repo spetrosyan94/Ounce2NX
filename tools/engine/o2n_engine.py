@@ -3289,17 +3289,25 @@ def cmd_job_watch(args):
             chunk = b""
         pos += len(chunk)
         buf += chunk
-        while b"\n" in buf:
-            line, buf = buf.split(b"\n", 1)
+        # On reconnect the log can contain tens of thousands of updates.
+        # Split once and only repaint the latest progress in each batch.
+        lines = buf.split(b"\n")
+        buf = lines.pop()
+        latest = None
+        for line in lines:
             try:
                 o = json.loads(line.decode("utf-8", "replace"))
             except ValueError:
                 o = {"t": "log", "level": "warn", "text": line.decode("utf-8", "replace")}
             t = o.get("t")
-            if t in ("log", "progress"):
+            if t == "progress":
+                latest = o
+            elif t == "log":
                 emit(t, **{k: v for k, v in o.items() if k != "t"})
             elif t == "error":
                 emit("log", level="warn", text=o.get("text", ""))
+        if latest:
+            emit("progress", **{k: v for k, v in latest.items() if k != "t"})
         if not alive and not chunk:
             break
         time.sleep(0.5)
