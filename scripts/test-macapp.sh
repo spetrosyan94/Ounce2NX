@@ -61,6 +61,8 @@ for l in open(sys.argv[1]):
 ' "$T/bundled.jsonl")
 [ -d "$CO" ] && [ -x "$PY" ] || fail "no checkout or Python after the install"
 case "$PY$CO" in *Ounce2NX.app*) fail "the install points into the app" ;; esac
+"$PY" -I -c 'import ctypes, libusb_package, usb1
+usb1.loadLibrary(ctypes.CDLL(str(libusb_package.get_library_path())))' || fail "DBI USB runtime"
 # The toolkit's licence texts (scripts/build-toolkit.py).
 for f in README.txt libnx.txt newlib.txt libvpx-PATENTS.txt hacBrewPack.txt mbedtls.txt \
          uam.txt switch-tools.txt Ryujinx.txt MsgPack-Cli.txt dotnet.txt; do

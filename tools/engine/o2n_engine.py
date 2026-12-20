@@ -667,8 +667,8 @@ def doctor_checks():
     if platform_name() == "macos":
         # macOS reaches the card itself over USB (hekate's USB mass
         # storage, scripts/o2n_card.py): nothing to install.
-        out.append(check("usb", "USB copies (hekate)", ["usb"], True,
-                         "the SD card over USB from hekate (USB mass storage)",
+        out.append(check("usb", "USB copies (DBI / Hekate)", ["usb"], True,
+                         "DBI MTP responder or Hekate USB mass storage",
                          optional=True))
     else:
         gio = which_any("gio") if platform_name() == "linux" else None
@@ -3390,9 +3390,12 @@ def open_card(via):
     except oc.CardError as e:
         # What helps depends on the way: FTP, USB or a card folder.
         way = (via or "ftp").strip()
-        raise Failure("no_card", redact(str(e)),
-                      fix_for("console" if way == "ftp" else
-                              "console_usb" if way == "usb" else "console_folder"))
+        if way == "mtp" and sys.platform == "darwin":
+            fix = "Start DBI MTP and close Android File Transfer on the Mac."
+        else:
+            fix = fix_for("console" if way == "ftp" else
+                          "console_usb" if way in ("usb", "mtp") else "console_folder")
+        raise Failure("no_card", redact(str(e)), fix)
 
 
 def with_card(via, fn):

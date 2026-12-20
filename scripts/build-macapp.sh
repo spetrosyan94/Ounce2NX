@@ -134,7 +134,7 @@ fetch "$PY_URL" "$PY_FILE" "$PY_SHA"
 tar -xzf "$CACHE/$PY_FILE" -C "$PAY"
 [ -x "$PAY/python/bin/python3" ] || fail "the Python archive holds no python/bin/python3"
 "$PAY/python/bin/python3" -I -m pip install --quiet --no-cache-dir --disable-pip-version-check \
-    --only-binary=:all: -r tools/shaders/requirements.txt
+    --only-binary=:all: -r tools/shaders/requirements.txt -r scripts/requirements-mac-usb.txt
 "$PAY/python/bin/python3" -I -c 'import lz4.block
 try:
     from compression import zstd
@@ -156,7 +156,7 @@ left="$(find "$PAY/python" \( -name '_dbm*' -o -name '_tkinter*' -o -name 'libtc
 # The licence texts cover these packages only (scripts/collect-licenses.py).
 for d in "$PYL"/python3.12/site-packages/*.dist-info; do
     case "$(basename "$d")" in
-        pip-*|lz4-*|backports_zstd-*) ;;
+        pip-*|lz4-*|backports_zstd-*|libusb1-*|libusb_package-*|importlib_resources-*) ;;
         *) fail "Python holds $(basename "$d"), which scripts/collect-licenses.py does not list" ;;
     esac
 done

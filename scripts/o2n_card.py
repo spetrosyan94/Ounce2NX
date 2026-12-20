@@ -1,5 +1,6 @@
-"""The console's SD card for scripts/sdftp.py, three ways:
+"""The console's SD card for scripts/sdftp.py, by transport:
 
+  mtp            DBI SD storage via libusb on macOS
   ftp            the console's FTP app (O2N_FTP_HOST, O2N_FTP_PORT,
                  O2N_FTP_USER, O2N_FTP_PASS in .env); the default
   usb            the console's USB file transfer app (MTP), reached with gio
@@ -752,6 +753,9 @@ def open_card(via, tmpdir=None):
     tmpdir = tmpdir or tempfile.gettempdir()
     if via == "ftp":
         return FtpCard(ftp_connect)
+    if via == "mtp" and sys.platform == "darwin":
+        from o2n_dbi import DbiCard
+        return DbiCard()
     if via in ("usb", "mtp"):
         if sys.platform == "darwin":
             return LocalCard(ums_card())

@@ -31,7 +31,10 @@ const std::vector<Way>& ways()
           "Start a USB file transfer app (MTP) on the console and plug the cable in. Needs gio "
           "(glib2 and gvfs-mtp)." },
 #elif defined(__APPLE__)
-        { "usb", "USB cable",
+        { "mtp", "DBI USB",
+          "Connect your Switch, open DBI and choose Run MTP responder. Close Android File Transfer "
+          "and other MTP apps on the Mac. Keep DBI open until the copy and verification finish." },
+        { "usb", "Hekate",
           "In hekate on the console, start Tools, USB Tools, SD Card, and plug the cable in: "
           "the card shows up on this Mac and is found by itself. Eject it before you leave "
           "hekate." },
@@ -48,6 +51,11 @@ std::string wayId()
     if (v.empty() || v == "ftp") {
         return "ftp";
     }
+#ifdef __APPLE__
+    if (v == "mtp") {
+        return v;
+    }
+#endif
     if (v == "usb" || v == "mtp") {
         return "usb";
     }
@@ -178,7 +186,7 @@ class ConsoleTab : public brls::Box
         way = new Segmented(labels, sel, [this](int i) {
             current = ways()[i].id;
             // Until a card folder is chosen, copies still go over FTP.
-            settings().via = current == "usb" ? "usb" : current == "folder" ? folderPath : "";
+            settings().via = current == "folder" ? folderPath : current == "ftp" ? "" : current;
             saveAndCheck();
             fill();
         });
@@ -215,11 +223,11 @@ class ConsoleTab : public brls::Box
             if (std::string(w.id) == "ftp") {
                 wayBox->addPage(ftpBox);
                 wayPages.push_back("ftp");
-            } else if (std::string(w.id) == "usb") {
+            } else if (std::string(w.id) != "folder") {
                 auto u = vbox();
                 u->addView(about(w));
                 wayBox->addPage(u);
-                wayPages.push_back("usb");
+                wayPages.push_back(w.id);
             }
         }
 

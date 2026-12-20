@@ -79,7 +79,10 @@ refuses it at its first start; allow it in System Settings, **Privacy &
 Security**, **Open Anyway**. Then follow the steps above.
 
 - Movie re-encoding needs ffmpeg: `brew install ffmpeg`
-- Copy to the console over FTP, over USB from hekate (Tools, USB Tools, SD
+- For direct USB, close other MTP apps on the Mac, start **Run MTP responder**
+  in DBI and select **DBI USB**. Only the SD card is used. Each file is read
+  back and checked. For operations that rename folders, use FTP or a mounted card.
+- You can also copy over FTP, over USB from hekate (Tools, USB Tools, SD
   Card), or with a card reader.
 - To build it from source instead: [docs/building.md](docs/building.md#macos).
 
