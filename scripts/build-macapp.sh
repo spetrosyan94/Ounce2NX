@@ -1,28 +1,5 @@
 #!/usr/bin/env bash
-# Builds dist/Ounce2NX-macos-arm64.zip: Ounce2NX.app, the desktop app with
-# everything it needs on a Mac, for the commit checked out here (docs/gui.md,
-# "macOS app"). The macOS counterpart of scripts/build-appimage.sh:
-#
-#   Contents/MacOS/Ounce2NX                        the app, SDL2 built in
-#   Contents/Resources/resources/, engine/         its resources and download
-#                                                  helper; resources/licenses:
-#                                                  the licence texts of all
-#                                                  this (scripts/collect-
-#                                                  licenses.py)
-#   Contents/Resources/payload/
-#     payload.json                                 the commit, a SHA-256 each
-#     source.zip                                   git archive of the commit
-#     ounce2nx-toolkit-macos-arm64.zip             its prebuilt tools
-#                                                  (scripts/build-toolkit.py)
-#     hacbrewpack-source-<commit>.zip              hacBrewPack's source (GPL-2.0)
-#     python/                                      Python with the extractor's
-#                                                  packages (without dbm and
-#                                                  tkinter)
-#
-# At its first start the app installs the payload into its data folder
-# (tools/engine/o2n_fetch.py bundled), as the AppImage does. The bundle is
-# signed ad hoc, not by a developer: macOS asks once before it opens it.
-#
+# Bundle the desktop app, its pinned Python, source and matching toolkit.
 # usage: scripts/build-macapp.sh [--staged] [--toolkit DIR] [--out DIR] [--allow-libs]
 #   --toolkit   where build-toolkit.py wrote the toolkit (default dist/)
 #   --allow-libs  skip the check of the app's libraries and oldest macOS
@@ -54,7 +31,7 @@ while [ $# -gt 0 ]; do
         --out) mkdir -p "$2"; OUT="$(cd "$2" && pwd)"; shift 2 ;;
         --staged) STAGED=1; shift ;;
         --allow-libs) ALLOW_LIBS=1; shift ;;
-        *) echo "usage: $0 [--toolkit DIR] [--out DIR] [--allow-libs]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--staged] [--toolkit DIR] [--out DIR] [--allow-libs]" >&2; exit 2 ;;
     esac
 done
 
@@ -87,8 +64,10 @@ REF="${O2N_APPIMAGE_REF:-$(git symbolic-ref --quiet --short HEAD 2>/dev/null || 
 
 TK="$TOOLKIT_DIR/ounce2nx-toolkit-macos-arm64.zip"
 [ -f "$TK" ] || fail "$TK is missing (scripts/build-toolkit.py)"
-HBP="$(ls "$TOOLKIT_DIR"/hacbrewpack-source-*.zip 2>/dev/null | head -n 1)"
-[ -n "$HBP" ] || fail "no hacbrewpack-source-*.zip in $TOOLKIT_DIR (scripts/build-toolkit.py)"
+sources=("$TOOLKIT_DIR"/hacbrewpack-source-*.zip)
+[ "${#sources[@]}" -eq 1 ] && [ -f "${sources[0]}" ] ||
+    fail "expected one hacbrewpack-source-*.zip in $TOOLKIT_DIR"
+HBP="${sources[0]}"
 python3 -I - "$TK" "$COMMIT" <<'EOF' || fail "the toolkit is not of commit ${COMMIT:0:12}"
 import json, sys, zipfile
 m = json.loads(zipfile.ZipFile(sys.argv[1]).read("manifest.json"))
@@ -178,7 +157,9 @@ PYTHON
 fi
 cp "$TK" "$PAY/"
 cp "$HBP" "$PAY/"
-python3 -I - "$PAY" "$REPO_NAME" "$REF" "$COMMIT" "$PY_NAME" "$(basename "$TK")" "$(basename "$HBP")" <<'EOF'
+# The installer reuses this directory across upgrades of the same Python.
+deps=$(cat tools/shaders/requirements.txt scripts/requirements-mac-usb.txt | shasum -a 256 | cut -c1-12)
+python3 -I - "$PAY" "$REPO_NAME" "$REF" "$COMMIT" "$PY_NAME-$deps" "$(basename "$TK")" "$(basename "$HBP")" <<'EOF'
 import hashlib, json, os, sys
 pay, repo, ref, commit, py, tk, hbp = sys.argv[1:8]
 def sha(n):

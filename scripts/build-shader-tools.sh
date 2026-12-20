@@ -168,11 +168,7 @@ if stale "$XLATE_OUT/o2n_xlate.dll" "$XLATE_OUT/.o2n-stamp" "$XLATE_STAMP"; then
         # No ICU on the user's system needed: the translator formats no text
         # by culture.
         sc=(-r "$rid" --self-contained true -p:InvariantGlobalization=true)
-        # On macOS the runtime is Microsoft's own, from NuGet: the packs
-        # Homebrew's .NET carries are its own build, which links Homebrew's
-        # libraries (brotli) by their paths there. No packs folder of the SDK
-        # is looked in, so every pack comes from NuGet; the SDK's own still
-        # tells restore which packages the framework holds.
+        # Use NuGet runtime packs to avoid linking against Homebrew libraries.
         if [ "$(uname -s)" = Darwin ]; then
             packs="$(dotnet msbuild "$ROOT/tools/shaders/xlate/o2n_xlate.csproj" -nologo \
                 -getProperty:NetCoreTargetingPackRoot)"

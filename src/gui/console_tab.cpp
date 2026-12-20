@@ -186,7 +186,10 @@ class ConsoleTab : public brls::Box
         way = new Segmented(labels, sel, [this](int i) {
             current = ways()[i].id;
             // Until a card folder is chosen, copies still go over FTP.
-            settings().via = current == "folder" ? folderPath : current == "ftp" ? "" : current;
+            settings().via = current == "folder" ? folderPath : current;
+            if (current == "ftp") {
+                settings().via.clear();
+            }
             saveAndCheck();
             fill();
         });

@@ -150,12 +150,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    # The macOS tools: the runtime and the settings app from the switch job,
-    # the rest built here. devkitPro's npdmtool and nacptool for macOS from
-    # its installer.
     needs: switch
-    # Any Apple silicon runner: build-toolkit.py checks the oldest macOS
-    # the tools run on, whatever the runner's own is.
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -194,10 +189,6 @@ jobs:
           if-no-files-found: error
 
   macapp:
-    # The macOS app with its Python and the toolkit of this commit, then
-    # checked with nothing of Homebrew's on the PATH. (GitHub's macOS
-    # runners can take long to come free: a job that got none can be run
-    # again on its own, Re-run failed jobs.)
     needs: macos
     runs-on: macos-latest
     timeout-minutes: 45

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Move Ounce2NX files to and from the console's SD card.
 
-usage: sdftp.py [--via ftp|usb|<URI>|<card folder>] [--tmp DIR] <command> ...
+usage: sdftp.py [--via ftp|usb|mtp|<URI>|<card folder>] [--tmp DIR] <command> ...
 
-Every command works every way (scripts/o2n_card.py):
+Transports (scripts/o2n_card.py):
+  mtp            DBI on macOS. Use FTP or a mounted card for folder renames.
   ftp            the console's FTP app (for example ftpd); the default
   usb            the console's USB file transfer app (MTP), with gio (glib2,
                  gvfs-mtp): faster for big files. Any gio URI (mtp://...,
@@ -11,12 +12,9 @@ Every command works every way (scripts/o2n_card.py):
                  hekate's USB mass storage, found among the mounted drives.
   <card folder>  the SD card mounted on this computer (a card reader)
 O2N_VIA sets the way when --via is not given. Writes are confined to
-/switch/ounce2nx/; nothing else on the card is touched. Every file goes to
-<name>.part, is checked (size and SHA-256 of sampled ranges; small files and
---full: the whole file; over USB the size, --full reads it back into a
-temporary file in --tmp DIR) and only then replaces <name>. A file that is
-there already with the same bytes is left alone. Over FTP an interrupted
-copy resumes where it stopped; over USB a file is copied whole again.
+/switch/ounce2nx/; nothing else on the card is touched. DBI verifies whole
+files and keeps a local backup in --tmp DIR while replacing a file.
+FTP supports resuming interrupted transfers.
 
 Configuration comes from the environment (scripts/env.sh loads .env):
   O2N_VIA        the way, as --via (default ftp)
@@ -110,7 +108,7 @@ Commands:
                                     games/<folder>/<base|updates/<ver>>/romfs,
                                     only what differs (--full: compare whole
                                     files). --pack, and on its own for a RomFS
-                                    of more than 32768 files and empty folders:
+                                    of more than 4096 files and empty folders:
                                     pack it first (romfs.o2n-pack next to the
                                     romfs folder, tools/host/o2n_romfs_pack.py)
                                     and copy the pack, a few big files, to

@@ -46,6 +46,7 @@ done
 HOST_PATH="$PATH"
 export PATH="$T/bin" HOME="$T/user"
 unset PYTHONPATH PYTHONHOME DOTNET_ROOT
+unset O2N_KEYS O2N_OUTPUT O2N_WORK O2N_VIA O2N_FTP_HOST O2N_FTP_USER O2N_FTP_PASS
 DATA="$T/user/Library/Ounce2NX"
 
 py0="$PAY/python/bin/python3"

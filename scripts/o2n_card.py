@@ -13,15 +13,10 @@
                  pick_storage picks a storage.
   <card folder>  the card itself, mounted on this computer (a card reader)
 
-Paths are the card's, from its root (/switch/ounce2nx/...). Every way lists,
-reads and writes the same. A file is written to <name>.part, checked, and
-then replaces <name>; one that is already there with the same bytes is left
-alone. The checks: size plus SHA-256 of sampled 1 MiB ranges (FTP and a
-mounted card), size only over MTP (its app serves whole files only); full=True
-compares the SHA-256 of the whole file (over MTP by reading it back into a
-temporary file). Only FTP resumes a .part that a stopped copy left. Over gio,
-a file whose name starts with '-' is written in place and then checked
-(gio rename reads such a name as an option).
+Paths start at the card root. FTP and mounted cards check sampled ranges
+or the whole file with full=True. Only FTP resumes partial transfers.
+GIO checks size unless full=True. DBI always checks SHA-256 and keeps a
+local recovery copy during replacement because it cannot rename files.
 """
 import hashlib
 import os
@@ -71,18 +66,12 @@ def sample_offsets(size):
 
 
 def mac_litter(name):
-    """Whether a name is one macOS writes beside the files of a FAT or exFAT
-    drive: .DS_Store (Finder's view settings) or ._<name> (the AppleDouble
-    file holding <name>'s extended attributes)."""
+    """Finder metadata and AppleDouble sidecars."""
     return name == ".DS_Store" or name.startswith("._")
 
 
 def drop_apple_double(path):
-    """Deletes the ._<name> file beside path on macOS. macOS marks every file
-    and folder a process makes (com.apple.provenance), and FAT and exFAT keep
-    such marks in that file; on the console it is a stray entry (an NSP
-    installer, hbmenu). Once the file is written it stays away: reading it
-    makes none."""
+    """Remove the sidecar macOS can create when writing to FAT or exFAT."""
     if sys.platform != "darwin":
         return
     d, n = os.path.split(path)
@@ -755,7 +744,7 @@ def open_card(via, tmpdir=None):
         return FtpCard(ftp_connect)
     if via == "mtp" and sys.platform == "darwin":
         from o2n_dbi import DbiCard
-        return DbiCard()
+        return DbiCard(tmpdir)
     if via in ("usb", "mtp"):
         if sys.platform == "darwin":
             return LocalCard(ums_card())

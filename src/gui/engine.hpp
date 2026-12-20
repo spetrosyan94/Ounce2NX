@@ -19,7 +19,7 @@ struct Settings
 {
     std::string repo;   // the Ounce2NX checkout whose engine runs
     std::string python; // empty: python3 (py -3 on Windows)
-    std::string via;    // ftp, usb or a card folder; empty: ftp
+    std::string via;    // ftp (default), usb, mtp or a card folder
     std::string host;   // the console's FTP address
     std::string port;   // its port; empty: 5000
     std::string user;   // its user; empty: anonymous

@@ -40,13 +40,17 @@ class DbiCard(card.Card):
     label = "DBI USB (SD Card)"
     checks = ("sha256", "sha256")
 
-    def __init__(self):
+    def __init__(self, tmpdir=None):
+        self.tmpdir = tmpdir
         self.stack = ExitStack()
         self.tx = -1
         self.cache = {}
         try:
-            import libusb_package
-            import usb1
+            try:
+                import libusb_package
+                import usb1
+            except ImportError as exc:
+                raise card.CardError("DBI requires scripts/requirements-mac-usb.txt") from exc
             self.usb = usb1
             usb1.loadLibrary(ctypes.CDLL(str(libusb_package.get_library_path())))
             ctx = self.stack.enter_context(usb1.USBContext())
@@ -89,10 +93,11 @@ class DbiCard(card.Card):
         if len(packet) < 12:
             raise card.CardError("Short USB response")
         total, kind, code, tx = struct.unpack_from("<IHHI", packet)
-        if tx != self.tx or total < len(packet) or (total > 16 << 20 and not sink):
+        streaming = kind == 2 and sink is not None
+        if tx != self.tx or total < len(packet) or (not streaming and total > 16 << 20):
             raise card.CardError("Invalid MTP packet")
         data = bytearray()
-        consume = sink if kind == 2 and sink else data.extend
+        consume = sink if streaming else data.extend
         consume(packet[12:])
         left = total - len(packet)
         while left:
@@ -105,8 +110,10 @@ class DbiCard(card.Card):
 
     def op(self, code, *params, data=None, source=None, size=0, progress=None, sink=None):
         self.tx += 1
+
         def header(kind, n):
             return struct.pack("<IHHI", 12 + n, kind, code, self.tx)
+
         try:
             self._write(header(1, 4 * len(params)) + struct.pack("<%dI" % len(params), *params))
             if data is not None:
@@ -228,6 +235,16 @@ class DbiCard(card.Card):
     def rename(self, src, dst):
         raise card.CardError("DBI cannot rename directories. Use FTP or a mounted card for this change.")
 
+    def _backup(self, path):
+        fd, backup = tempfile.mkstemp(prefix="ounce2nx-dbi-", dir=self.tmpdir)
+        os.close(fd)
+        try:
+            self.get(path, backup)
+        except BaseException:
+            os.unlink(backup)
+            raise
+        return backup
+
     def put(self, local, path, full=False, base=0, size=None, done_before=0, total=None, quiet=False):
         # DBI rejects both SetObjectPropValue and overwriting an object.
         # Retain a local recovery copy until readback succeeds.
@@ -245,16 +262,15 @@ class DbiCard(card.Card):
             self.mkdirs(posixpath.dirname(path))
             backup = None
             if self.size(path) is not None:
-                fd, backup = tempfile.mkstemp(prefix="ounce2nx-dbi-")
-                os.close(fd)
-                self.get(path, backup)
-                self.remove(path)
+                backup = self._backup(path)
             try:
+                if backup and not self.remove(path):
+                    raise card.CardError("Cannot remove the previous file")
                 f.seek(base)
                 self._create(path, f, size, progress)
                 if not self.same(local, base, size, path, True):
                     raise card.CardError("DBI readback failed for " + path)
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
                 if backup:
                     raise card.CardError("%s. Previous %s saved at %s" % (exc, path, backup)) from exc
                 raise

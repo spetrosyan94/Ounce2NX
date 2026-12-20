@@ -408,9 +408,7 @@ void install()
         g_mono = g_regular;
     }
     NVGcontext* vg = Application::getNVGContext();
-    // No Chinese system font from borealis: a CJK one of the system's. (On
-    // macOS borealis loads a Korean one, whose Hanja lack many Japanese and
-    // Chinese characters: this one goes after it.)
+    // The default Korean font on macOS lacks some Chinese and Japanese glyphs.
     if (Application::getFont(brls::FONT_CHINESE_SIMPLIFIED) < 0) {
         std::string cjk = systemCjkFont();
         if (!cjk.empty() && Application::loadFontFromFile("o2n-cjk", cjk)) {

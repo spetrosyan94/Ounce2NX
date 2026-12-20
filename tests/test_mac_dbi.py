@@ -15,6 +15,7 @@ class DBITests(unittest.TestCase):
     def setUp(self):
         self.sd = object.__new__(dbi.DbiCard)
         self.sd.tx = 0
+        self.sd.tmpdir = None
         self.sd.handle = Mock()
         self.sd.usb = Mock(USBError=OSError)
 
@@ -47,7 +48,9 @@ class DBITests(unittest.TestCase):
     def test_retain_original_on_bad_readback(self):
         self.sd.same = Mock(return_value=False)
         self.sd.size = Mock(return_value=3)
-        self.sd.mkdirs = self.sd.remove = self.sd._create = Mock()
+        self.sd.mkdirs = Mock()
+        self.sd.remove = Mock(return_value=True)
+        self.sd._create = Mock()
         self.sd.get = Mock(side_effect=lambda src, dest: Path(dest).write_bytes(b"old"))
         with tempfile.NamedTemporaryFile() as f:
             with self.assertRaisesRegex(dbi.card.CardError, "readback failed") as error:
@@ -82,3 +85,22 @@ class DBITests(unittest.TestCase):
         self.sd.handle.bulkWrite.return_value = 1
         with self.assertRaisesRegex(dbi.card.CardError, "Short USB write"):
             self.sd._write(b"partial")
+
+    def test_incomplete_backup_leaves_original_in_place(self):
+        self.sd.same = Mock(return_value=False)
+        self.sd.size = Mock(return_value=3)
+        self.sd.mkdirs = Mock()
+        self.sd.get = Mock(side_effect=dbi.card.CardError("disconnected"))
+        self.sd.remove = Mock()
+        with tempfile.TemporaryDirectory() as folder, tempfile.NamedTemporaryFile() as f:
+            self.sd.tmpdir = folder
+            with self.assertRaisesRegex(dbi.card.CardError, "disconnected"):
+                self.sd.put(f.name, dbi.card.ROOT + "/test")
+            self.sd.remove.assert_not_called()
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_oversized_response_is_never_streamed(self):
+        self.sd.handle.bulkRead.return_value = struct.pack("<IHHI", 1 << 30, 3, 0x2001, 0)
+        with self.assertRaisesRegex(dbi.card.CardError, "Invalid MTP packet"):
+            self.sd._read(Mock())
+        self.sd.handle.bulkRead.assert_called_once()

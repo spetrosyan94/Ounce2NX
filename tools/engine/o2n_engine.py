@@ -498,6 +498,7 @@ FIX = {
         "macos": "ffmpeg with libvpx (VP9): 'brew install ffmpeg'",
     },
     "usb": {
+        "macos": "Install scripts/requirements-mac-usb.txt for DBI or use Hekate USB mass storage",
         "linux": "Install glib2 and gvfs-mtp (gio) for copies over USB; FTP needs nothing",
         "any": "USB copies work only on Linux and macOS so far; use FTP or a card reader",
     },
@@ -665,11 +666,10 @@ def doctor_checks():
     out.append(check("ffmpeg", "ffmpeg with VP9", ["movies"], not ffmpeg_why,
                      ffmpeg_why or ffmpeg, optional=True))
     if platform_name() == "macos":
-        # macOS reaches the card itself over USB (hekate's USB mass
-        # storage, scripts/o2n_card.py): nothing to install.
-        out.append(check("usb", "USB copies (DBI / Hekate)", ["usb"], True,
-                         "DBI MTP responder or Hekate USB mass storage",
-                         optional=True))
+        dbi = all(importlib.util.find_spec(m) for m in ("usb1", "libusb_package"))
+        detail = ("DBI MTP responder or Hekate USB mass storage" if dbi else
+                  "Hekate only. DBI needs scripts/requirements-mac-usb.txt")
+        out.append(check("usb", "USB copies", ["usb"], dbi, detail, optional=True))
     else:
         gio = which_any("gio") if platform_name() == "linux" else None
         out.append(check("usb", "USB copies (gio)", ["usb"], bool(gio),
@@ -3145,10 +3145,7 @@ def cmd_job_run(args):
         raise Failure("running", "The shader pack is being built already.")
     awake = None
     if sys.platform == "darwin":
-        # A build takes hours; a Mac left alone would sleep and stop it.
-        # caffeinate holds the system awake while this process lives (-w),
-        # and it is a child of this process, not the job's command itself:
-        # job-stop signals this process's group.
+        # Keep the Mac awake only for the lifetime of the shader job.
         try:
             awake = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -3396,7 +3393,6 @@ def open_card(via):
     try:
         return sd, oc.open_card(via)
     except oc.CardError as e:
-        # What helps depends on the way: FTP, USB or a card folder.
         way = (via or "ftp").strip()
         if way == "mtp" and sys.platform == "darwin":
             fix = "Start DBI MTP and close Android File Transfer on the Mac."

@@ -50,9 +50,7 @@ void runPicker(const std::string& title, const std::string& start,
     }).detach();
 }
 
-// Where a picker opens. macOS's dialog (pfd runs osascript) starts only in
-// a folder that exists: a file there, or a folder that is gone, makes it
-// fail at once, as if cancelled. So the nearest folder that exists.
+// macOS file dialogs require an existing directory as their starting location.
 std::string startIn(const std::string& start)
 {
 #ifdef __APPLE__
