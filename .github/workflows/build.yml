@@ -1,0 +1,202 @@
+name: Build packages
+
+on:
+  workflow_call:
+    inputs:
+      mac_only:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  switch:
+    # The runtime and the settings app (Switch code: the same for every
+    # system), and devkitPro's npdmtool and nacptool.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    container: devkitpro/devkita64:latest
+    steps:
+      - name: Host tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git make cmake ninja-build patch ca-certificates \
+            g++ meson python3-mako bison flex
+          need=""
+          for p in deko3d uam switch-glm; do dkp-pacman -Q "$p" >/dev/null 2>&1 || need="$need $p"; done
+          if [ -n "$need" ]; then dkp-pacman -Sy --noconfirm $need; fi
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          ./scripts/fetch-borealis.sh
+          # Ounce2NX's uam first: the runtime compiles its present upscaler
+          # shaders with it, and turns the upscalers off without it.
+          ./scripts/build-shader-tools.sh --uam-only
+          make app
+          test -f build/o2n-game.elf
+          if grep -aq "built without Ounce2NX's uam" build/o2n-game.elf; then
+            echo "the runtime was built without Ounce2NX's uam" >&2
+            exit 1
+          fi
+          # Every library the runtime links has its licence text listed.
+          python3 -I scripts/collect-licenses.py --check-runtime-map app/build/game/o2n-game.map
+          # The versions behind third_party/licenses' libnx and newlib texts.
+          dkp-pacman -Q devkitA64 libnx deko3d switch-tools || true
+          grep -h "_NEWLIB_VERSION " "$DEVKITPRO/devkitA64/aarch64-none-elf/include/_newlib_version.h" || true
+      - name: Collect
+        run: |
+          mkdir -p out/build out/external/bin
+          cp build/o2n-game.nso build/Ounce2NX.nro out/build/
+          cp "$DEVKITPRO/tools/bin/npdmtool" "$DEVKITPRO/tools/bin/nacptool" out/external/bin/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: switch
+          path: out/
+          if-no-files-found: error
+
+  linux:
+    if: ${{ !inputs.mac_only }}
+    needs: switch
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+      - name: Host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build python3-mako python3-venv
+          # No jemalloc: the toolkit's uam may link only the C and C++ runtimes.
+          if pkg-config --exists jemalloc; then
+            echo "jemalloc is installed; uam would link it" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@v8
+        with:
+          name: switch
+          path: .
+      - name: Build
+        run: |
+          chmod +x external/bin/npdmtool external/bin/nacptool
+          ./scripts/build-hacbrewpack.sh
+          # The translator with the .NET runtime beside it: users need no .NET.
+          O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
+          # The settings app's licence texts come from borealis's checkout.
+          ./scripts/fetch-borealis.sh
+          python3 scripts/build-toolkit.py --out dist
+      - name: Check the translator of the toolkit
+        run: external/xlate/o2n_xlate selftest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: toolkit-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  appimage:
+    # The desktop app with its Python and the toolkit of this commit; built
+    # on the oldest system it is for, then checked there and in bare
+    # containers of other distributions (no Python, no .NET in them).
+    needs: linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Host tools
+        run: |
+          sudo apt-get update
+          # SDL2 is built into the app; it needs these headers to open a
+          # window on X11 and Wayland with OpenGL (it loads the libraries
+          # themselves at run time).
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ curl \
+            squashfs-tools imagemagick libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxss-dev libxkbcommon-dev libwayland-dev \
+            wayland-protocols libdecor-0-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libgles2-mesa-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev
+      - uses: actions/download-artifact@v8
+        with:
+          name: toolkit-linux-x86_64
+          path: dist
+      - name: Build
+        run: ./scripts/build-appimage.sh --toolkit dist --out out
+      - name: Test on Ubuntu 22.04
+        run: ./scripts/test-appimage.sh out/Ounce2NX-x86_64.AppImage
+      - name: Test on other distributions
+        run: |
+          for img in debian:12 fedora:41 archlinux:latest; do
+            docker run --rm -v "$PWD:/w:ro" -w /w "$img" \
+              bash /w/scripts/test-appimage.sh /w/out/Ounce2NX-x86_64.AppImage
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: appimage-linux-x86_64
+          path: out/Ounce2NX-x86_64.AppImage
+          if-no-files-found: error
+
+  macos:
+    needs: switch
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+      - name: Host tools
+        run: |
+          brew install ninja bison
+          # No jemalloc: the toolkit's uam may link only the system's libraries.
+          if brew list jemalloc >/dev/null 2>&1; then brew uninstall --ignore-dependencies jemalloc; fi
+          curl -fsSL -o dkp.pkg https://github.com/devkitPro/pacman/releases/download/v6.0.2/devkitpro-pacman-installer.pkg
+          sudo installer -pkg dkp.pkg -target /
+          sudo dkp-pacman -S --needed --noconfirm switch-tools
+      - uses: actions/download-artifact@v8
+        with:
+          name: switch
+          path: .
+      - name: Build
+        run: |
+          # The switch job's npdmtool and nacptool are Linux's.
+          cp /opt/devkitpro/tools/bin/npdmtool /opt/devkitpro/tools/bin/nacptool external/bin/
+          ./scripts/build-hacbrewpack.sh
+          # The translator with the .NET runtime beside it: users need no .NET.
+          O2N_XLATE_SELF_CONTAINED=1 ./scripts/build-shader-tools.sh
+          # The settings app's licence texts come from borealis's checkout.
+          ./scripts/fetch-borealis.sh
+          python3 scripts/build-toolkit.py --out dist
+      - name: Check the translator of the toolkit
+        run: external/xlate/o2n_xlate selftest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: toolkit-macos-arm64
+          path: dist/
+          if-no-files-found: error
+
+  macapp:
+    needs: macos
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Host tools
+        run: brew install ninja
+      - uses: actions/download-artifact@v8
+        with:
+          name: toolkit-macos-arm64
+          path: dist
+      - name: Build
+        run: ./scripts/build-macapp.sh --toolkit dist --out out
+      - name: Desktop regression tests
+        run: python3 -m unittest discover -s tests
+      - name: Test
+        env:
+          O2N_TEST_UI: ${{ inputs.mac_only && '1' || '0' }}
+        run: ./scripts/test-macapp.sh out/Ounce2NX-macos-arm64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macapp-macos-arm64
+          path: out/Ounce2NX-macos-arm64.zip
+          if-no-files-found: error
