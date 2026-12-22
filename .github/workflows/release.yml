@@ -13,6 +13,11 @@
 name: release
 
 on:
+  workflow_call:
+    inputs:
+      mac_only:
+        type: boolean
+        default: false
   workflow_dispatch:
   push:
     tags: ["v*"]
@@ -71,6 +76,7 @@ jobs:
           if-no-files-found: error
 
   linux:
+    if: ${{ !inputs.mac_only }}
     needs: switch
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -205,6 +211,8 @@ jobs:
       - name: Desktop regression tests
         run: python3 -m unittest discover -s tests
       - name: Test
+        env:
+          O2N_TEST_UI: ${{ inputs.mac_only && '1' || '0' }}
         run: ./scripts/test-macapp.sh out/Ounce2NX-macos-arm64.zip
       - uses: actions/upload-artifact@v7
         with:
@@ -214,7 +222,7 @@ jobs:
 
   release:
     # Only for a tag, and only as a draft.
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/v') && !inputs.mac_only
     needs: [linux, appimage, macos, macapp]
     runs-on: ubuntu-22.04
     timeout-minutes: 10

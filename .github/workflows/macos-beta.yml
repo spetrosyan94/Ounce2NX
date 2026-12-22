@@ -1,0 +1,56 @@
+name: macOS beta
+on:
+  push:
+    branches: [macos-releases]
+    tags: ['macos-arm64-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-beta-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  validate:
+    if: github.repository == 'spetrosyan94/Ounce2NX'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(awk '/^#define O2N_VERSION / {gsub(/"/, "", $3); print $3}' include/o2n/version.h)
+          prefix="macos-arm64-$version-beta."
+          number=${GITHUB_REF_NAME#"$prefix"}
+          [[ -n "$version" && "$number" != "$GITHUB_REF_NAME" && "$number" =~ ^[1-9][0-9]*$ ]]
+
+  build:
+    needs: validate
+    uses: ./.github/workflows/release.yml
+    with:
+      mac_only: true
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macapp-macos-arm64
+      - name: Publish tested Apple silicon build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          app=Ounce2NX-macos-arm64.zip
+          sha256sum "$app" > "$app.sha256"
+          version=${GITHUB_REF_NAME#macos-arm64-}
+          gh release create "$GITHUB_REF_NAME" "$app" "$app.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "Ounce2NX ${version%-beta.*} for macOS (Apple silicon) — Beta ${version##*.}" \
+            --notes "Unofficial Apple silicon build. Extract $app into an empty folder and replace the entire app. Ad hoc signed, without Apple notarization. SHA-256 attached."
