@@ -1,5 +1,7 @@
 # Ounce2NX
 
+This fork adds an [Apple silicon build](https://github.com/spetrosyan94/Ounce2NX/tree/macos-arm64) with USB transfers through DBI. [Mac releases](https://github.com/spetrosyan94/Ounce2NX/releases) · [GBAtemp](https://gbatemp.net/posts/10971846/) · [Support the Mac build on Boosty](https://boosty.to/solidhard1)
+
 Ounce2NX runs Switch 2 games natively on a Switch 1, from your own game
 dumps. Each game gets its own installable NSP.
 
