@@ -185,5 +185,6 @@ codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP" || fail "the bundle's signature does not verify"
 mkdir -p "$OUT"
 rm -f "$OUT/Ounce2NX-macos-arm64.zip"
-ditto -c -k --keepParent "$APP" "$OUT/Ounce2NX-macos-arm64.zip"
+# AppleDouble sidecars inside the signed bundle break verification after unzip.
+ditto -c -k --norsrc --keepParent "$APP" "$OUT/Ounce2NX-macos-arm64.zip"
 echo "build-macapp: $OUT/Ounce2NX-macos-arm64.zip ($(du -m "$OUT/Ounce2NX-macos-arm64.zip" | cut -f1) MiB, commit ${COMMIT:0:12}, $REPO_NAME $REF)"

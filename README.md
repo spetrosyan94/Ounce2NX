@@ -73,10 +73,13 @@ Run the AppImage in WSL2 with Ubuntu.
 ## macOS
 
 Download `Ounce2NX-macos-arm64.zip` from [Releases](../../releases) (Apple
-silicon, macOS 12 or newer), unzip it and move `Ounce2NX.app` to
-Applications. The app is not signed by a registered developer: macOS
-refuses it at its first start; allow it in System Settings, **Privacy &
-Security**, **Open Anyway**. Then follow the steps above.
+silicon, macOS 12 or newer). Extract it into an empty folder and move
+`Ounce2NX.app` to Applications. Replace the old app without merging bundles.
+
+The app is ad hoc signed and has no Apple notarization. If macOS cannot
+verify the developer, see [Apple’s instructions](https://support.apple.com/102445).
+If macOS reports a damaged app, stop and check the ZIP against the release
+checksum. Then follow the setup steps above once the app opens.
 
 - Movie re-encoding needs ffmpeg: `brew install ffmpeg`
 - For direct USB, close other MTP apps on the Mac, start **Run MTP responder**

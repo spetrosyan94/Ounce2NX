@@ -24,6 +24,11 @@ cd "$T"
 ditto -x -k "$ZIP" "$T" || fail "the zip does not unpack"
 A="$T/Ounce2NX.app"
 codesign --verify --deep --strict "$A" || fail "the bundle's signature does not verify"
+# ditto consumes AppleDouble entries, while unzip extracts them as files.
+unzip -q "$ZIP" -d "$T/unzip" || fail "unzip could not extract the app"
+codesign --verify --deep --strict "$T/unzip/Ounce2NX.app" ||
+    fail "the bundle's signature does not verify after unzip"
+echo "test-macapp: signature valid after ditto and unzip"
 R="$A/Contents/Resources"
 PAY="$R/payload"
 L=resources/licenses

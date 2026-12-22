@@ -101,8 +101,9 @@ On macOS the same `make`, `make shader-tools` and `build-toolkit.py` lines
 make `dist/ounce2nx-toolkit-macos-arm64.zip` (`macos-x86_64` on an Intel
 Mac), then `scripts/build-macapp.sh` makes the app,
 `dist/Ounce2NX-macos-arm64.zip` (Apple silicon only so far), and
-`scripts/test-macapp.sh dist/Ounce2NX-macos-arm64.zip` checks it with no
-tools on the PATH. Its tools must run on macOS 12.0 (the oldest
+`scripts/test-macapp.sh dist/Ounce2NX-macos-arm64.zip` verifies the signature
+after extraction with both `ditto` and `unzip`, then tests the bundled
+tools with a minimal PATH. Its tools must run on macOS 12.0 (the oldest
 .NET 10 runs on) and link only the system's libraries: `build-toolkit.py`
 refuses anything else (`otool`). `build-hacbrewpack.sh` and
 `build-shader-tools.sh` build for macOS 12.0, and the translator takes
