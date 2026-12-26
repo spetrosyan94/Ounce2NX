@@ -33,3 +33,7 @@ for change in 's/star-fox/other/' 's/131072/131073/' 's/0x0100839f67bb0000/0x1/'
     done
 done
 echo "Star Fox module and packaging checks passed"
+
+cc -std=c11 -Wall -Werror -Iinclude/o2n ports/star-fox/check-budget.c -o "$tmp/check-budget"
+"$tmp/check-budget"
+echo "Frame generation memory checks passed"

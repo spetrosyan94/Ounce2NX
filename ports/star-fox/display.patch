@@ -1,0 +1,236 @@
+--- a/src/runtime/boot.c
++++ b/src/runtime/boot.c
+@@ -1632,6 +1632,7 @@
+ #include "sf_identity.h"
+ 
+ SfGraphics sf_graphics;
++unsigned sf_menu_floor;
+ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
+              const O2nBootHooks *hooks, char *err, size_t errsz)
+ {
+@@ -2398,7 +2399,7 @@
+                     wrc=-1;break;
+                 }
+                 mt.text[0xb8afe24/4]=0x7100071fu;
+-                O2N_INFO("P352: full-v3 Star Fox streamer selection active");
++                O2N_INFO("P361: full-v3 Star Fox streamer selection active");
+                 static const unsigned wake[][3] = {
+                     {0xbe32728,0x52800021,0x52800041}, /* SOCK_DGRAM */
+                     {0xbe3272c,0x528000c2,0x52800222}, /* IPPROTO_UDP */
+@@ -2460,6 +2461,14 @@
+                     snprintf(rerr,sizeof(rerr),"navi context mismatch"); wrc=-1; break;
+                 }
+                 mt.text[0xba5b7a4/4]=0xd40000e1u;
++                /* v131072: use the two final DRS factors, before integer sizing. */
++                const unsigned scales=0xb45b6d4/4;
++                if(mt.text[scales-1]!=0xb90236e8u || mt.text[scales]!=0x7940430au ||
++                   mt.text[scales+1]!=0x7940470bu || mt.text[scales+2]!=0x12003d48u) {
++                    snprintf(rerr,sizeof(rerr),"final DRS size mismatch"); wrc=-1; break;
++                }
++                mt.text[scales]=0xd40000e1u;
++                mt.text[scales+1]=0x2d400101u; /* ldp s1,s0,[x8], next instruction replaces w8 */
+                 const unsigned scale_a=0xb4498ac/4, scale_b=0xb45218c/4;
+                 if (mt.text[scale_a]!=0xbd43a3e0 || mt.text[scale_a+1]!=0x1e270302 ||
+                     mt.text[scale_a+2]!=0x1e20c001 || mt.text[scale_a+3]!=0xf9419be9 ||
+--- a/src/runtime/nvn_dk.c
++++ b/src/runtime/nvn_dk.c
+@@ -15542,6 +15542,7 @@
+ static uint64_t sf_size_stamp;
+ static uint64_t sf_meteo_stamp;
+ #include "o2n/sf_flight.h"
++#include "o2n/sf_budget.h"
+ static SfFlight sf_play;
+ // Record one viewport per size class, not the allocation size of its texture.
+ static void sf_view_sample(const NvnReplayState *rs) {
+@@ -15552,7 +15553,7 @@
+     unsigned half=(w<(int)sf_graphics.min_w) + 2u*(rs->last_rt.ncolor>1);
+     if(last[half]==g_presents_seen)return;
+     last[half]=g_presents_seen;
+-    O2N_INFO("P352: geometry frame %lu viewport %dx%d targets %u dst %u flight %u",
++    O2N_INFO("P361: geometry frame %lu viewport %dx%d targets %u dst %u flight %u",
+              (unsigned long)g_presents_seen,w,h,(unsigned)rs->last_rt.ncolor,(unsigned)rs->last_rt.color[0].tex,(unsigned)sf_in_flight);
+ }
+ // P339 environment hints retained for RCAS scale only, never for flight.
+@@ -15560,7 +15561,7 @@
+     const DkViewport *v=&rs->vp[0];
+     if(rs->gkey_ps!=0x0f0b0892d2218cf0ull || rs->gkey_vs!=0x8b15d0678323bd4eull ||
+        !rs->have_rt || !rs->last_rt.ncolor) return;
+-    if(!sf_meteo_stamp) O2N_INFO("P352: Meteo viewport %dx%d targets %u present %lu",(int)v->width,(int)v->height,(unsigned)rs->last_rt.ncolor,(unsigned long)g_presents_seen);
++    if(!sf_meteo_stamp) O2N_INFO("P361: Meteo viewport %dx%d targets %u present %lu",(int)v->width,(int)v->height,(unsigned)rs->last_rt.ncolor,(unsigned long)g_presents_seen);
+     // Viewport can be a subpass. scene_stretch_find validates the actual input.
+     sf_meteo_stamp=g_presents_seen;
+     if(v->width>=sf_graphics.min_w && v->width<=sf_graphics.width &&
+@@ -15817,7 +15818,7 @@
+     bool flight=sf_playing(&sf_play,g_presents_seen);
+     if (flight!=sf_in_flight) {
+         sf_in_flight=flight;
+-        O2N_INFO("P352: common flight %u frame %lu matched %lu streak %u changed %lu",
++        O2N_INFO("P361: common flight %u frame %lu matched %lu streak %u changed %lu",
+             (unsigned)flight,(unsigned long)g_presents_seen,(unsigned long)sf_play.matched,sf_play.streak,(unsigned long)sf_play.changed);
+         O2N_INFO("P316: flight %u present %lu world %lu hud %lu",(unsigned)flight,
+             (unsigned long)g_presents_seen,(unsigned long)(sf_meteo_stamp>sf_world_stamp?sf_meteo_stamp:sf_world_stamp),(unsigned long)sf_hud_stamp);
+@@ -19662,6 +19663,16 @@
+         static bool budget,previous_budget;
+         uint64_t frame=g_presents_seen;
+         sf_context(&sf_play,frame,o2n_fg_paused(),sf_in_flight && sf_playing(&sf_play,frame));
++        bool menu=sf_play.frame==frame && sf_play.menu && !sf_play.mission &&
++                  !sf_in_flight && !o2n_fg_paused();
++        static unsigned menu_run, flips;
++        if (!menu) menu_run=0;
++        else if(menu_run<5) ++menu_run;
++        unsigned was=__atomic_load_n(&sf_menu_floor,__ATOMIC_RELAXED);
++        if(was!=(menu_run==5)){
++            __atomic_store_n(&sf_menu_floor,menu_run==5,__ATOMIC_RELEASE);
++            if(flips++<30) O2N_INFO("P361: menu floor %u present %lu",(unsigned)(menu_run==5),(unsigned long)frame);
++        }
+         unsigned kind=sf_fg_scene(&sf_play,frame,sf_graphics.fg,sf_in_flight);
+         bool clear=!stall_ms && !hold && w->shown_crop[2]==1280 &&
+                    w->shown_crop[3]==720 && !o2n_fg_paused() &&
+@@ -19671,9 +19682,9 @@
+             uint64_t cap=0,used=0;
+             budget=R_SUCCEEDED(svcGetInfo(&cap,InfoType_TotalMemorySize,CUR_PROCESS_HANDLE,0)) &&
+                    R_SUCCEEDED(svcGetInfo(&used,InfoType_UsedMemorySize,CUR_PROCESS_HANDLE,0)) &&
+-                   cap>=used && cap-used>=(128ull<<20);
++                   sf_cinema_budget(cap,used,sf_fg_resident());
+             if(!retry || budget!=previous_budget)
+-                O2N_INFO("P352: cinematic budget %u free %lu MiB frame %lu",
++                O2N_INFO("P361: cinematic budget %u free %lu MiB frame %lu",
+                     (unsigned)budget,(unsigned long)(cap>=used?(cap-used)>>20:0),(unsigned long)frame);
+             previous_budget=budget;
+             retry=frame+30;
+@@ -19686,7 +19697,7 @@
+         if(samples==300){
+             O2N_INFO("P316: FG probe present %lu scene %u eligible %u interval1 %u stalls %u crop %dx%d",
+                       (unsigned long)frame,valid,active,interval1,stalls,w->shown_crop[2],w->shown_crop[3]);
+-            O2N_INFO("P352: mode %u present %lu cinematic %u requested %u",
++            O2N_INFO("P361: mode %u present %lu cinematic %u requested %u",
+                      (unsigned)sf_graphics.fg,(unsigned long)frame,cinema,allowed);
+             samples=valid=active=interval1=stalls=cinema=allowed=0;
+         }
+--- a/src/runtime/gate.c
++++ b/src/runtime/gate.c
+@@ -2079,7 +2079,7 @@
+         if (!o2n_strcmp(loc, "main+0xba5771c")) {
+             static unsigned skipped;
+             if (!__atomic_fetch_add(&skipped,1,__ATOMIC_RELAXED))
+-                O2N_INFO("P352: unused webcam Navi input initialization skipped");
++                O2N_INFO("P361: unused webcam Navi input initialization skipped");
+             return;
+         }
+         if (!o2n_strcmp(loc, "main+0xba5b7a4")) {
+@@ -2112,6 +2112,19 @@
+             if (before==3) *count=2;
+             f->x[8]=*count;
+             O2N_INFO("P316: render.frame_buffer_count %u -> %u",before,*count);
++            return;
++        }
++        if (!o2n_strcmp(loc,"main+0xb45b6d4")) {
++            const uint16_t *size=(const uint16_t *)(uintptr_t)(f->cs[5]+0x20);
++            uint32_t *xy=(uint32_t *)(uintptr_t)(f->cs[4]+0x160);
++            unsigned w=size[0],h=size[1],x=xy[0],y=xy[1];
++            f->x[10]=w; f->x[11]=h; f->x[8]=(uintptr_t)xy;
++            bool scene=w==sf_graphics.width && h==sf_graphics.height;
++            bool half=scene && x>=0x3efd70a4u && x<=0x3f0147aeu && y>=0x3efd70a4u && y<=0x3f0147aeu;
++            if(half) xy[0]=xy[1]=0x3f400000u;
++            static unsigned calls[3];
++            unsigned n=__atomic_add_fetch(calls+scene+half,1,__ATOMIC_RELAXED);
++            if(n<=4 || !(n%300)) O2N_INFO("P361: scale %ux%u %x %x half %u n %u",w,h,x,y,(unsigned)half,n);
+             return;
+         }
+         bool first_scale=!o2n_strcmp(loc,"main+0xb4498ac");
+@@ -2611,7 +2624,11 @@
+         if (!o2n_strcmp(loc,"main+0xb451504")) {
+             uint32_t raw=*(uint32_t *)((uintptr_t)(f+1)+16);
+             if (raw==0x3f400000u) {
+-                raw=sf_graphics.floor_bits;
++                bool menu=__atomic_load_n(&sf_menu_floor,__ATOMIC_ACQUIRE);
++                raw=menu?0x3f800000u:sf_graphics.floor_bits;
++                static unsigned seen_menu;
++                if(menu && __atomic_fetch_add(&seen_menu,1,__ATOMIC_RELAXED)<3)
++                    O2N_INFO("P361: menu read %s floor %x",loc,raw);
+                 *(uint32_t *)((uintptr_t)(f+1)+16)=raw;
+             }
+             f->x[2]=6693;
+@@ -2623,7 +2640,11 @@
+         if (!o2n_strcmp(loc,"main+0xb451530")) {
+             uint32_t raw=*(uint32_t *)((uintptr_t)(f+1)+16);
+             if (raw==0x3f400000u) {
+-                raw=sf_graphics.floor_bits;
++                bool menu=__atomic_load_n(&sf_menu_floor,__ATOMIC_ACQUIRE);
++                raw=menu?0x3f800000u:sf_graphics.floor_bits;
++                static unsigned seen_menu;
++                if(menu && __atomic_fetch_add(&seen_menu,1,__ATOMIC_RELAXED)<3)
++                    O2N_INFO("P361: menu read %s floor %x",loc,raw);
+                 *(uint32_t *)((uintptr_t)(f+1)+16)=raw;
+             }
+             f->x[2]=34247;
+--- a/src/runtime/nvn_fg.c
++++ b/src/runtime/nvn_fg.c
+@@ -796,11 +796,15 @@
+ }
+ 
+ /* The queue, the command memory and the generator, for w x h frames. */
++static uint64_t sf_fg_charge;
++uint64_t sf_fg_resident(void) {
++    return g_fg.fg && !g_fg.failed ? sf_fg_charge : 0;
++}
+ static bool fg_init(uint32_t w, uint32_t h)
+ {
+     DkDevice dev = g_nvn.dev;
+     uint64_t used0 = 0, used1 = 0, total = 0;
+-    svcGetInfo(&used0, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
++    bool measured = R_SUCCEEDED(svcGetInfo(&used0, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0));
+     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+     uint32_t e0 = o2n_nvn_dk_errors();
+     DkMemBlockMaker mm;
+@@ -851,7 +855,9 @@
+     g_fg.h = h;
+     g_fg.held = false;
+     g_fg.refresh = 0;
+-    svcGetInfo(&used1, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
++    bool recorded = R_SUCCEEDED(svcGetInfo(&used1, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0));
++    sf_fg_charge = measured && recorded && used1 > used0 ? used1-used0 : 0;
++    O2N_INFO("SF: resident FG estimate %lu KiB", (unsigned long)(sf_fg_charge>>10));
+     /* o2n_vsnprintf has no floating point: the flow scale as a percentage */
+     O2N_INFO("NVN: frame generation: %s network, %ux%u frames, flow %ux%u (scale %u%%, %u levels); %lu KiB "
+              "of memory with its queue (%lu of %lu MiB in use now)",
+@@ -1998,6 +2004,7 @@
+     return false;
+ }
+ 
++uint64_t sf_fg_resident(void) { return 0; }
+ bool o2n_fg_on(void)
+ {
+     return false;
+--- a/src/runtime/nvn_priv.h
++++ b/src/runtime/nvn_priv.h
+@@ -1616,6 +1616,7 @@
+    stages' counts from nvn_dk.c. o2n_fg_fini: with the device. The mode
+    comes from o2n_nvn_set_frame_generation (o2n/gfx.h). */
+ bool o2n_fg_on(void);
++uint64_t sf_fg_resident(void);
+ bool o2n_fg_ready(uint32_t w, uint32_t h);
+ DkCmdBuf o2n_fg_begin(uint32_t calls);
+ void o2n_fg_end(void);
+--- a/include/o2n/starfox.h
++++ b/include/o2n/starfox.h
+@@ -7,6 +7,7 @@
+     uint8_t fg;
+ } SfGraphics;
+ extern SfGraphics sf_graphics;
++extern unsigned sf_menu_floor;
+ static inline SfGraphics sf_resolve(const O2nConfig *cfg)
+ {
+     uint32_t w = cfg->sf_width == 0 ? 832 : cfg->sf_width == 2 ? 928 : 896;
+--- /dev/null
++++ b/include/o2n/sf_budget.h
+@@ -0,0 +1,9 @@
++#pragma once
++#include <stdint.h>
++#include <stdbool.h>
++/* Experimental reserve: 96 MiB plus up to 16 MiB for initialization. Once initialized, count
++   only the observed part of the FG allocation, capped at 16 MiB. */
++static inline bool sf_cinema_budget(uint64_t cap, uint64_t used, uint64_t resident) {
++    const uint64_t allowance = resident < (16ull<<20) ? resident : (16ull<<20);
++    return cap>=used && cap-used >= (112ull<<20)-allowance;
++}

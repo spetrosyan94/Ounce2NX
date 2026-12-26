@@ -10,6 +10,7 @@ patch=$out/ports/star-fox/runtime.patch
 (
     cd "$out"
     git apply --no-index --whitespace=error "$patch"
+    git apply --no-index --whitespace=error ports/star-fox/display.patch
 )
 trap - EXIT
 printf '%s\n' "$out"
