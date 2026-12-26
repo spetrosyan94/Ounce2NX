@@ -104,6 +104,19 @@ static bool span(const O2nGiveback *g, uint64_t addr, uint64_t size, bool outer,
     return true;
 }
 
+bool o2n_gb_defer_empty(O2nGiveback *g, uint64_t addr, uint64_t size)
+{
+    uint64_t first, end;
+    if (!size || ((addr | size) & (O2N_GB_CHUNK - 1)) || size > UINT64_MAX - addr ||
+        !span(g, addr, size, false, &first, &end) ||
+        end - first != (size >> O2N_GB_SHIFT) || o2n_gb_out(g, addr, size)) {
+        return false;
+    }
+    note_drops(g, first, end - first, false);
+    set_bits(g, first, end - first);
+    return true;
+}
+
 bool o2n_gb_is_out(const O2nGiveback *g, uint64_t addr)
 {
     uint64_t a, b;

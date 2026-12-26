@@ -1,3 +1,5 @@
+#include "o2n/starfox.h"
+#include "sf_defer.h"
 /*
  * SVC gate dispatcher. Runs on game threads: see the rules in gate.h.
  * Built with -mgeneral-regs-only.
@@ -956,6 +958,7 @@ static uint32_t g_lazy_fail_logged, g_lazy_missed_logged[0x80];
    atomics only. Returns the last map's result. */
 static const O2nGbOps k_gate_gb_ops = {o2n_commit_svc_unmap, o2n_commit_svc_map,
                                        o2n_safe_all_zero};
+volatile uint64_t sf_fault_record[3];
 static uint32_t g_gb_fail_logged;
 
 static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
@@ -963,12 +966,23 @@ static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
     if (!size || !__atomic_load_n(&g_o2n_gb.bits, __ATOMIC_ACQUIRE)) {
         return 0;
     }
+    uint64_t sf_t=armGetSystemTick();
+    unsigned sf_tries=0;
     uint32_t rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
     O2nOomWaits w = {0};
     while (o2n_commit_rc_waits(rc) && o2n_commit_oom_more(&g_o2n_commit, &w)) {
+        sf_tries++;
         rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
     }
     if (rc && __atomic_fetch_add(&g_gb_fail_logged, 1, __ATOMIC_RELAXED) == 0) {
+        u64 total=0,used=0;
+        uint64_t elapsed=armTicksToNs(armGetSystemTick()-sf_t)/1000;
+        svcGetInfo(&total,InfoType_TotalMemorySize,CUR_PROCESS_HANDLE,0);
+        svcGetInfo(&used,InfoType_UsedMemorySize,CUR_PROCESS_HANDLE,0);
+        unsigned pending=0;
+        for (uint64_t i=addr&~65535ull;i<addr+size && i-(addr&~65535ull)<0x1000000;i+=65536)
+            pending+=o2n_gb_is_out(&g_o2n_gb,i);
+        O2N_ERR("P316: IPC retries %u elapsedUs %lu freeKiB %lu pending64 %u inside %u",sf_tries,elapsed,(total-used)>>10,pending,(unsigned)(addr-g_o2n_gb.base<g_o2n_gb.size));
         O2N_ERR("game memory: mapping what a GPU-only pool gave back in [0x%lx, +0x%lx) before "
                 "svc 0x%x failed: 0x%x",
                 (unsigned long)addr, (unsigned long)size, svc, rc);
@@ -1422,8 +1436,8 @@ static void lazy_check(uint32_t n, const uint64_t *in, const uint64_t *out)
 
 O2nGatePhys g_o2n_gate_phys;
 static uint32_t g_phys_fail_logged, g_phys_big_logged, g_phys_oom_logged;
-#define PHYS_BIG_MAP (32ull << 20) /* maps this large are logged, the first ones */
-#define PHYS_BIG_LOGGED 24u
+#define PHYS_BIG_MAP (8ull << 20) /* maps this large are logged, the first ones */
+#define PHYS_BIG_LOGGED 320u
 #define PHYS_FAIL_LOGGED 8u /* then every 64th failure */
 #define PHYS_QUERY_MAX 256u
 
@@ -1511,14 +1525,61 @@ static void limited_call(uint32_t n, const uint64_t *args, uint64_t *r)
 
 /* MapPhysicalMemory (0x2C) or UnmapPhysicalMemory (0x2D) with arguments in:
    sends it and counts what it did. */
+#include "sf_high.h"
+static uint64_t sf_reservation;
+static uint64_t sf_112;
+static void sf_residency(void)
+{
+    uint64_t pool=__atomic_load_n(&sf_112,__ATOMIC_ACQUIRE);
+    if(pool){
+        uint64_t size=112ull<<20;
+        uint64_t missing=o2n_gb_out(&g_o2n_gb,pool,size);
+        O2N_INFO("P316: sparse112 backed estimate %lu KiB, out %lu KiB",(size-missing)>>10,missing>>10);
+    }
+    uint64_t base=__atomic_load_n(&sf_reservation,__ATOMIC_ACQUIRE);
+    if (!base) return;
+    uint64_t bytes=202ull<<20;
+    uint64_t out=o2n_gb_out(&g_o2n_gb,base,bytes);
+    O2N_INFO("P316: streamer range backed estimate %lu KiB, out %lu KiB",(bytes-out)>>10,out>>10);
+}
 static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site)
 {
     O2nGatePhys *p = &g_o2n_gate_phys;
     if (n == 0x2D) {
+        uint64_t pool=__atomic_load_n(&sf_112,__ATOMIC_ACQUIRE);
+        if(pool && in[0]<pool+(112ull<<20) && in[0]+in[1]>pool)
+            __atomic_compare_exchange_n(&sf_112,&pool,0,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
         gb_edges(in[0], in[1]);
     }
     uint64_t before = mapped_in(in[0], in[1]);
-    o2n_svc_invoke(r, n);
+    /* Star Fox v131072: this single reservation exceeds the physical budget.
+       Only admit a new, fully empty range in the own-memory fault handler.
+       Existing CPU fault, SVC and NVN paths still back individual chunks on use. */
+    bool deferred = n == 0x2C && in[1] == (202ull << 20) && (__atomic_load_n(&p->mapped, __ATOMIC_RELAXED) >> 20) == 796 && before == 0 &&
+                    own_inside(in[0]) && o2n_gb_defer_empty(&g_o2n_gb, in[0], in[1]);
+    /* Star Fox v131072, observed SDK allocation before NVN pool 49.
+       Keep the streaming reservation independent from this secondary pool. */
+    if (!deferred && n==0x2C && in[1]==(112ull<<20) && !before &&
+        own_inside(in[0]) && own_inside(in[0]+in[1]-1)){
+        uint64_t mib=__atomic_load_n(&p->mapped,__ATOMIC_RELAXED)>>20;
+        char alloc_site[48];
+        o2n_gate_describe(site,alloc_site,sizeof(alloc_site));
+        if(mib>=2264 && mib<=2300 && !o2n_strcmp(alloc_site,"sdk+0x1a4568") &&
+           o2n_gb_defer_empty(&g_o2n_gb,in[0],in[1])){
+            deferred=true;
+            __atomic_store_n(&sf_112,in[0],__ATOMIC_RELEASE);
+            O2N_INFO("P316: sparse112 before %lu MiB",mib);
+        }
+    }
+    if (deferred) {
+        r[0] = 0;
+        if(in[1]==(202ull<<20))
+            __atomic_store_n(&sf_reservation,in[0],__ATOMIC_RELEASE);
+        O2N_INFO("game memory: deferred %lu MiB in fresh 64 KiB chunks",
+                 (unsigned long)(in[1] >> 20));
+    } else {
+        o2n_svc_invoke(r, n);
+    }
     uint32_t rc = (uint32_t)r[0];
     /* A map that fails for want of memory waits for reclaim passes, as the
        runtime's own maps do (o2n/commit.h): on the Switch 2 the game has
@@ -1557,6 +1618,20 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
         }
     }
     char where[48];
+    /* Use the existing sparse path only after a failed, still-empty fresh map.
+       Never replace sf_reservation, which tracks the distinct streaming pool. */
+    if (n==0x2C && rc==0x10801 && tries && before==0 && in[1]==(58ull<<20) &&
+        own_inside(in[0]) && own_inside(in[0]+in[1]-1)) {
+        const uint64_t mapped=__atomic_load_n(&p->mapped,__ATOMIC_RELAXED)>>20;
+        o2n_gate_describe(site,where,sizeof(where));
+        if (mapped>=3432 && mapped<=3466 && !o2n_strcmp(where,"sdk+0x1a4568") &&
+            mapped_in(in[0],in[1])==0 && o2n_gb_defer_empty(&g_o2n_gb,in[0],in[1])) {
+            deferred=true;
+            r[0]=0;
+            rc=0;
+            O2N_INFO("P316: late sparse 58 MiB mapped %lu after %u waits",mapped,tries);
+        }
+    }
     if (rc != 0) {
         if (n != 0x2C) {
             return;
@@ -1571,6 +1646,7 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
             uint64_t free_mib;
             phys_free_mib(&free_mib);
             o2n_gate_describe(site, where, sizeof(where));
+            sf_residency();
             O2N_ERR("game memory: MapPhysicalMemory(0x%lx, %lu KiB) at %s failed with 0x%x "
                     "(failure %lu%s); the game has %lu MiB mapped itself (%lu MiB of it given "
                     "back by the runtime), lazy memory %lu MiB; %lu MiB free in the process",
@@ -1583,8 +1659,13 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
         }
         return;
     }
-    uint64_t after = mapped_in(in[0], in[1]), now;
-    o2n_nvn_gb_forget(in[0], in[1]); /* no longer given back by the runtime */
+    uint64_t after = deferred ? in[1] : mapped_in(in[0], in[1]), now;
+    if (!deferred) {
+        if (n == 0x2D && before != UINT64_MAX && own_inside(in[0])) {
+            before += o2n_gb_out(&g_o2n_gb, in[0], in[1]);
+        }
+        o2n_nvn_gb_forget(in[0], in[1]);
+    }
     if (n == 0x2C) {
         uint64_t added = before == UINT64_MAX || after == UINT64_MAX || after < before
                              ? in[1]
@@ -1639,6 +1720,7 @@ void o2n_gate_phys_status(bool final)
     last = calls;
     uint64_t free_mib;
     phys_free_mib(&free_mib);
+    sf_residency();
     O2N_INFO("game memory: %lu MiB mapped by the game itself (MapPhysicalMemory; peak %lu MiB; "
              "%lu maps, %lu unmaps, %lu failed maps%s; %lu maps waited for a reclaim pass and "
              "then succeeded); %lu MiB free in the process",
@@ -1709,6 +1791,19 @@ static void ipc_long_note(uint64_t ticks, uint32_t handle, uint32_t cmd)
     }
 }
 
+/* Applications can have zero kernel events and no spare session slots.
+   An anonymous server port with no clients never has a pending connection.
+   The guest can wait on it and close it normally. No session is opened. */
+static uint32_t make_idle_handle(uint32_t *out)
+{
+    Handle client;
+    Result rc = svcCreatePort(out, &client, 1, false, NULL);
+    if (!rc) {
+        svcCloseHandle(client);
+    }
+    return rc;
+}
+
 static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, size_t cap,
                          uint64_t site, uint64_t game_fp)
 {
@@ -1725,6 +1820,7 @@ static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, 
     o2n_ipc_begin(&c, handle, msg, cap);
     c.send = runtime_send;
     c.send_ctx = &svc;
+    c.make_idle_handle = make_idle_handle;
     o2n_ipc_translate(&c, msg, cap);
     uint32_t closes[O2N_IPC_MAX_HANDLES];
     uint32_t n_close = 0;
@@ -1946,6 +2042,626 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         }
         break;
     case 0x07: { /* ExitProcess */
+        char loc[48];
+        o2n_gate_describe(site_of(f), loc, sizeof(loc));
+        if (!o2n_strcmp(loc, "main+0xba52c8c")) {
+            char system_name[48]={0};
+            if (r[3]) copy_name(system_name,sizeof(system_name),r[3],47);
+            O2N_ERR("P316: watchdog system %s elapsed %u ms",system_name,(unsigned)(r[1]-r[0]));
+            r[0]=(uint32_t)r[2]; /* mov w0,w8 after mov w8,w2 */
+            return;
+        }
+        bool first_local = !o2n_strcmp(loc,"main+0xb8db948");
+        if (first_local || !o2n_strcmp(loc,"main+0xb8db9e4")) {
+            uint8_t *dst=(uint8_t *)(uintptr_t)(first_local ? f->cs[0]+32 : f->x[10]);
+            const uint16_t dims[4]={sf_graphics.shadow,sf_graphics.shadow/2,1,1};
+            __builtin_memcpy(dst,dims,sizeof dims);
+            O2N_INFO("P316: local light atlas %s %ux%u",loc,(unsigned)dims[0],(unsigned)dims[1]);
+            return;
+        }
+        if (!o2n_strcmp(loc, "main+0xb8af574")) {
+            int32_t *limit=(int32_t *)((uintptr_t)(f+1)+16);
+            int32_t was=*limit;
+            if (was==3072) *limit=200;
+            f->x[8]=*(const uint64_t *)(uintptr_t)(f->cs[0]+8);
+            O2N_INFO("P316: render.streamer_max_used %d -> %d MiB",was,*limit);
+            return;
+        }
+        if (!o2n_strcmp(loc, "main+0xb66a334")) {
+            uint32_t *layers=(uint32_t *)((uintptr_t)(f+1)+16+0x48);
+            uint32_t before=*layers;
+            if (before==64) *layers=4;
+            f->x[8]=*layers;
+            O2N_INFO("P316: render.decal_atlas_max_layers %u -> %u",before,*layers);
+            return;
+        }
+        static uint64_t sf_cam_obj;
+        if (!o2n_strcmp(loc, "main+0xba5771c")) {
+            static unsigned skipped;
+            if (!__atomic_fetch_add(&skipped,1,__ATOMIC_RELAXED))
+                O2N_INFO("P352: unused webcam Navi input initialization skipped");
+            return;
+        }
+        if (!o2n_strcmp(loc, "main+0xba5b7a4")) {
+            static unsigned probes;
+            uint64_t obj=__atomic_load_n(&sf_cam_obj,__ATOMIC_ACQUIRE);
+            r[0]=*(const uint64_t *)(uintptr_t)(r[2]+0x10);
+            if (__atomic_fetch_add(&probes,1,__ATOMIC_RELAXED)<2 || !r[0])
+                O2N_INFO("P316: navi after cam %u same object %u field nonnull %u",
+                    (unsigned)(obj!=0),(unsigned)(r[2]==obj),(unsigned)(r[0]!=0));
+            return;
+        }
+        if (!o2n_strcmp(loc, "main+0xb44b50c")) {
+            /* Mirror first-time context assignment at main+0xba5591c.
+               Leave webcam acquisition disabled on hardware lacking camera input. */
+            uint64_t *cam=(uint64_t *)(uintptr_t)r[0];
+            if (cam && r[1] && !cam[3]) {
+                cam[3]=r[1];
+                cam[2]=*(uint64_t *)(uintptr_t)(r[1]+0x2ed0);
+                O2N_INFO("P316: webcam context init nonnull %u",(unsigned)(cam[2]!=0));
+            }
+            __atomic_store_n(&sf_cam_obj,r[0],__ATOMIC_RELEASE);
+            static unsigned updates;
+            if (!__atomic_fetch_add(&updates,1,__ATOMIC_RELAXED))
+                O2N_INFO("P316: webcam update disabled at %s",loc);
+            return;
+        }
+        if (!o2n_strcmp(loc, "main+0xb66a208")) {
+            uint32_t *count=(uint32_t *)((uintptr_t)(f+1)+16+0x48);
+            uint32_t before=*count;
+            if (before==3) *count=2;
+            f->x[8]=*count;
+            O2N_INFO("P316: render.frame_buffer_count %u -> %u",before,*count);
+            return;
+        }
+        bool first_scale=!o2n_strcmp(loc,"main+0xb4498ac");
+        if (first_scale || !o2n_strcmp(loc,"main+0xb45218c")) {
+            uintptr_t sp0=(uintptr_t)(f+1)+16;
+            uint32_t *scale=(uint32_t *)(first_scale ? sp0+0x3a0 : game_fp-0x100);
+            uint32_t raw=*scale;
+            if (!raw || (raw>sf_graphics.scale_bits && raw<=0x40000000u)) *scale=sf_graphics.scale_bits;
+            if (first_scale) f->x[9]=*(uint64_t *)(sp0+0x330);
+            else f->x[8]=0x38fa0000;
+            static unsigned seen_scale[2];
+            if (__atomic_fetch_add(&seen_scale[first_scale],1,__ATOMIC_RELAXED)<2)
+                O2N_INFO("P316: render.resolution_scale_handheld %s 0x%x -> 0x%x",loc,raw,*scale);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb45c0d4")) {
+            uint32_t val=*(const uint8_t *)((uintptr_t)(f+1)+16+1904);
+            f->x[8]=val;
+            static unsigned calls,last;
+            unsigned n=__atomic_add_fetch(&calls,1,__ATOMIC_RELAXED);
+            unsigned old=__atomic_exchange_n(&last,val,__ATOMIC_RELAXED);
+            if(n<=2 || old!=val || !(n%600))
+                O2N_INFO("P316: light fog_allowed %u call %u",val,n);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb45f6ac")) {
+            uint32_t val=*(const uint8_t *)((uintptr_t)(f+1)+16+0);
+            f->x[8]=val;
+            static unsigned calls,last;
+            unsigned n=__atomic_add_fetch(&calls,1,__ATOMIC_RELAXED);
+            unsigned old=__atomic_exchange_n(&last,val,__ATOMIC_RELAXED);
+            if(n<=2 || old!=val || !(n%600))
+                O2N_INFO("P316: light fog_enabled %u call %u",val,n);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb463964")) {
+            uint32_t val=*(const uint8_t *)((uintptr_t)(f+1)+16+144);
+            f->x[8]=val;
+            static unsigned calls,last;
+            unsigned n=__atomic_add_fetch(&calls,1,__ATOMIC_RELAXED);
+            unsigned old=__atomic_exchange_n(&last,val,__ATOMIC_RELAXED);
+            if(n<=2 || old!=val || !(n%600))
+                O2N_INFO("P316: light gi_enabled %u call %u",val,n);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb45f870")) {
+            uint32_t val=*(const uint32_t *)((uintptr_t)(f+1)+16+0);
+            f->x[8]=val;
+            static unsigned calls,last;
+            unsigned n=__atomic_add_fetch(&calls,1,__ATOMIC_RELAXED);
+            unsigned old=__atomic_exchange_n(&last,val,__ATOMIC_RELAXED);
+            if(n<=2 || old!=val || !(n%600))
+                O2N_INFO("P316: light fog_h %u call %u",val,n);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb453cf4")) {
+            uint32_t page=*(const uint32_t *)((uintptr_t)(f+1)+16+0xf0);
+            f->x[9]=page>1024 && page<=4096 ? 1024 : page;
+            static unsigned seen_page;
+            if (__atomic_fetch_add(&seen_page,1,__ATOMIC_RELAXED)<4)
+                O2N_INFO("P316: render.shadow_reserve_page_size effective %u -> %u, target %u",
+                        page,(unsigned)f->x[9],(unsigned)f->x[8]);
+            return;
+        }
+        static uintptr_t sf_atlas[16];
+        if (!o2n_strcmp(loc,"main+0xb453d5c")) {
+            f->x[8]=*(const uint32_t *)((uintptr_t)(f+1)+16+0x110);
+            unsigned slot=(unsigned)f->cs[7];
+            if(slot<16) __atomic_store_n(&sf_atlas[slot],r[0],__ATOMIC_RELEASE);
+            const uint16_t *a=(const uint16_t *)(uintptr_t)r[0];
+            O2N_INFO("P316: atlas init slot %u actual %ux%u reserve_w %u",slot,(unsigned)a[16],(unsigned)a[17],(unsigned)f->x[8]);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb8dfe48")) {
+            const uint16_t *a=(const uint16_t *)(uintptr_t)f->cs[0];
+            r[4]=a[16];
+            if (a[48]==3840 && a[49]==2160) {
+                static unsigned sf_res_trace;
+                if (__atomic_fetch_add(&sf_res_trace,1,__ATOMIC_RELAXED)<24)
+                    O2N_INFO("P316: reserve 4K actual %ux%u prior %ux%u backing %u",(unsigned)a[16],(unsigned)a[17],(unsigned)a[50],(unsigned)a[51],r[6]!=0);
+            }
+            if (r[4]>=2048 && r[5]>=2048) {
+                unsigned slot=0;
+                while(slot<16 && __atomic_load_n(&sf_atlas[slot],__ATOMIC_ACQUIRE)!=f->cs[0]) ++slot;
+                O2N_INFO("P316: atlas use slot %u actual %ux%u reserve %ux%u",slot,(unsigned)r[4],(unsigned)r[5],(unsigned)a[48],(unsigned)a[49]);
+            }
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb44bd30")) {
+            uint32_t page=f->x[8] & 0xffffu;
+            f->x[8]=page>1024 && page<=4096 ? 1024 : page;
+            static unsigned shadow_log;
+            if (page==4096 && __atomic_fetch_add(&shadow_log,1,__ATOMIC_RELAXED)<2)
+                O2N_INFO("P316: shadow page after selection %u -> %u", page,(unsigned)f->x[8]);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb8c0ce0")) {
+            uint32_t page=*(const uint32_t *)((uintptr_t)(f+1)+16);
+            f->x[8]=page==64 ? 16 : page;
+            static unsigned shadow_log;
+            if (__atomic_fetch_add(&shadow_log,1,__ATOMIC_RELAXED)<2)
+                O2N_INFO("P316: render.max_probes %u -> %u", page,(unsigned)f->x[8]);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb453bf8")) {
+            uint32_t page=*(const uint32_t *)(game_fp-0x100);
+            f->x[9]=page>1024 && page<=4096 ? 1024 : page;
+            O2N_INFO("P316: shadow page at init %u -> %u",page,(unsigned)f->x[9]);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb751f74")) {
+            f->x[4]=(uint32_t)f->cs[8];
+            unsigned w=f->x[2], h=f->x[3];
+            if (w==3840 && h==2160) { f->x[2]=1280; f->x[3]=720; }
+            O2N_INFO("P316: window args %ux%u -> %ux%u",w,h,(unsigned)f->x[2],(unsigned)f->x[3]);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb8dfdac")) {
+            uint16_t *a=(uint16_t *)(uintptr_t)f->cs[0];
+            f->x[0]=*(const uint64_t *)(uintptr_t)(f->x[0]+0x2f20);
+            if (a[48]==1920 && a[49]==1080 && (a[16]>1920 || a[17]>1080) && a[16]<=3840 && a[17]<=2160 && a[50]==1920 && a[51]==1080) {
+                O2N_INFO("P316: larger target %ux%u",(unsigned)a[16],(unsigned)a[17]);
+            }
+            if (a[48]==1920 && a[49]==1080 && a[16] && a[16]<=sf_graphics.width && a[17] && a[17]<=sf_graphics.height && !a[50] && !a[51] &&
+                !*(const uint64_t *)(const void *)(a+44)) {
+                a[48]=sf_graphics.width; a[49]=sf_graphics.height;
+                O2N_INFO("P316: fresh reserve 1920x1080 -> %ux%u actual %ux%u",sf_graphics.width,sf_graphics.height,(unsigned)a[16],(unsigned)a[17]);
+            } else if (a[48]==sf_graphics.width && a[49]==sf_graphics.height && a[50]==sf_graphics.width && a[51]==sf_graphics.height &&
+                       (a[16]>sf_graphics.width || a[17]>sf_graphics.height) && a[16]<=1920 && a[17]<=1080) {
+                a[48]=1920; a[49]=1080;
+                O2N_INFO("P316: grow reserve to 1080 actual %ux%u",(unsigned)a[16],(unsigned)a[17]);
+            } else if (a[48]==1920 && a[49]==1080) {
+                static unsigned cnt1080;
+                if (__atomic_fetch_add(&cnt1080,1,__ATOMIC_RELAXED)<40) O2N_INFO("P316: unchanged 1080 actual %ux%u",(unsigned)a[16],(unsigned)a[17]);
+            }
+            if (a[48]==3840 && a[49]==2160 && a[16] && a[16]<=1920 && a[17] && a[17]<=1080 && !a[50] && !a[51] &&
+                !*(const uint64_t *)(const void *)(a+44)) {
+                a[48]=1920; a[49]=1080;
+                O2N_INFO("P316: fresh reserve 3840x2160 -> 1920x1080 actual %ux%u",(unsigned)a[16],(unsigned)a[17]);
+            }
+            return;
+        }
+        static uintptr_t sf_pool;
+        static unsigned sf_moves,sf_interior;
+        static unsigned sf_denied,sf_last_size;
+        if (!o2n_strcmp(loc,"main+0xb8b0304")) {
+            f->x[9]=*(uint32_t *)((uintptr_t)(f+1)+16+0x44);
+            __atomic_add_fetch(&sf_denied,1,__ATOMIC_RELAXED);
+            __atomic_store_n(&sf_last_size,(uint32_t)f->cs[7],__ATOMIC_RELAXED);
+            return;
+        }
+        if (!o2n_strcmp(loc, "main+0xb8afcec")) {
+            __atomic_store_n(&sf_pool,*(const uintptr_t *)(f->cs[0]+16),__ATOMIC_RELAXED);
+            int32_t was=(int32_t)f->x[8], limit=was>2 ? 2 : was;
+            *(int32_t *)((uintptr_t)(f+1)+16+0x6c)=limit;
+            static unsigned calls;
+            unsigned n=__atomic_add_fetch(&calls,1,__ATOMIC_RELAXED);
+            if (!(n%150)) {
+                uint8_t *base=(uint8_t *)(uintptr_t)f->cs[0];
+                O2N_INFO("P316: queued %u slots %lx skipped %u lastSize %u step %u",
+                    *(uint32_t *)(base+0x30),__atomic_load_n((uint64_t *)(base+0x40),__ATOMIC_RELAXED),
+                    __atomic_load_n(&sf_denied,__ATOMIC_RELAXED),__atomic_load_n(&sf_last_size,__ATOMIC_RELAXED),n);
+            }
+            if (n<=2 || !(n%300))
+                O2N_INFO("P316: render.streamer_inflight %d -> %d call %u",was,limit,n);
+            return;
+        }
+        /* All observations below are serialized by this pool's lock. */
+        typedef struct { unsigned head, behind; uint16_t seen, short_list; } View;
+        typedef struct {
+            uint32_t off,need;
+            uint64_t raw,align;
+            uint16_t split,first,choice;
+            View view;
+        } Origin;
+        _Static_assert(sizeof(Origin)==48,"restore P171 origin stride");
+        static Origin origin[1024];
+        static View pending;
+        static unsigned split,first_bin,choice;
+        static unsigned cap_seen,large_gives,held206;
+        unsigned pool_tag=8;
+        if (!o2n_strcmp(loc,"main+0xb7f0bd0") || !o2n_strcmp(loc,"main+0xb7f0a18")) {
+            const uint8_t *p=(const uint8_t *)(uintptr_t)f->cs[1];
+            if ((uintptr_t)p==__atomic_load_n(&sf_pool,__ATOMIC_RELAXED) &&
+                *(const uint64_t *)(p+16)==209715200) {
+                unsigned cap=*(const uint32_t *)(p+12);
+                pool_tag=0;
+                if (cap!=cap_seen) {
+                    O2N_INFO("P316: capacity %u to %u",cap_seen,cap);
+                    cap_seen=cap;
+                }
+            }
+        }
+        if (!o2n_strcmp(loc,"main+0xb7f0bd0")) {
+            const uint8_t *pool=(const uint8_t *)(uintptr_t)f->cs[1];
+            f->x[11]=*(const uint64_t *)(pool+24);
+            if (pool_tag<8) {
+                unsigned i=(unsigned)f->cs[3];
+                const SfBlock *node=(const SfBlock *)(uintptr_t)f->x[10];
+                unsigned active=(uintptr_t)pool==__atomic_load_n(&sf_pool,__ATOMIC_RELAXED);
+                if (i<1024 && i<*(const unsigned *)(pool+12) && node==*(const SfBlock *const *)(pool+0x868)+i) {
+                    if(node->off<=209715200 && f->x[9]<=209715200 && first_bin<208 && choice<208)
+                        origin[i]=(Origin){(uint32_t)node->off,(uint32_t)f->x[9],f->cs[2],f->x[8],
+                            active?split:2,active?first_bin:0,active?choice:0,pending};
+                    else origin[i]=(Origin){0};
+                    if (active && f->cs[2]==134217728ull && node->off<=209715200ull &&
+                        f->x[9]>=134217728ull && f->x[9]<=209715200ull-node->off) {
+
+                        unsigned nth=__atomic_add_fetch(&large_gives,1,__ATOMIC_RELAXED);
+                        O2N_INFO("P316: guard epoch %u holds %u",nth,held206);
+                        held206=0;
+                        if (nth<=12 || !(nth%128))
+                            O2N_INFO("P316: pool128 give %u idx %u off %lu need %lu before %lu",
+                                nth,i,node->off,f->x[9],f->x[11]);
+                    }
+                    if (f->x[9]==1465856 || f->x[9]==66048) {
+                        static unsigned hits;
+                        if(__atomic_fetch_add(&hits,1,__ATOMIC_RELAXED)<5)
+                            O2N_INFO("P316: give %u idx %u off %lu raw %lu align %lu active %u",
+                                pool_tag,i,node->off,f->cs[2],f->x[8],active);
+                    }
+                }
+            }
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb7f0bcc")) {
+            SfBlock *low=(SfBlock *)(uintptr_t)f->x[10];
+            uint32_t j=(uint32_t)f->x[11],i=(uint32_t)f->cs[3];
+            low->next=j; /* original store, including unrelated pools */
+            const uint8_t *pool=(const uint8_t *)(uintptr_t)f->cs[1];
+            if ((uintptr_t)pool==__atomic_load_n(&sf_pool,__ATOMIC_RELAXED)) {
+                SfBlock *nodes=*(SfBlock *const *)(pool+0x868);
+                uint32_t cap=*(const uint32_t *)(pool+12);
+                uint64_t span=*(const uint64_t *)(pool+16);
+                split=1;
+                static unsigned seen,moved;
+                if (!__atomic_exchange_n(&seen,1,__ATOMIC_RELAXED))
+                    O2N_INFO("P316: split span %lu cap %u",span,cap);
+                if(nodes && i<cap && nodes+i==low &&
+                   sf_place_high(nodes,cap,i,j,span,f->x[9],f->cs[2])) {
+                    unsigned hits=__atomic_add_fetch(&moved,1,__ATOMIC_RELAXED);
+                    if (hits<=3 || !(hits%100))
+                        O2N_INFO("P316: high %u bytes %lu from %lu to %lu",hits,
+                                 f->x[9],nodes[j].off,low->off);
+                }
+                if(f->x[9]==1465856 && low->off>(47ull<<20) && low->off<(145ull<<20)){
+                    static unsigned mid;
+                    unsigned hit=__atomic_add_fetch(&mid,1,__ATOMIC_RELAXED);
+                    if(hit<=5 || !(hit%25))
+                        O2N_INFO("P316: middle %u off %lu payload %lu",hit,low->off,f->cs[2]);
+                }
+            }
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb7f0a18")) {
+            const uint8_t *pool=(const uint8_t *)(uintptr_t)f->cs[1];
+            uint64_t mask=*(const uint64_t *)(pool+0x20);
+            f->x[11]=mask;
+            if ((uintptr_t)pool==__atomic_load_n(&sf_pool,__ATOMIC_RELAXED)) {
+                first_bin=(unsigned)f->x[10];choice=0;split=0;
+                pending=(View){0};
+            }
+            if (pool_tag==0 && mask && f->cs[2] && f->cs[2]<134217728ull &&
+                __atomic_load_n(&large_gives,__ATOMIC_RELAXED)!=0 && held206<65536 &&
+                f->x[10]<208 && f->x[9]>=f->cs[2] && f->x[9]-f->cs[2]<=65536) {
+                unsigned sel=sf_protect(pool,*(const SfBlock*const*)(pool+0x868),
+                    *(const uint32_t*)(pool+12),mask,f->x[10],f->x[9]);
+                if(sel==UINT32_MAX){
+                    ++held206;
+                    if(!(held206&(held206-1)) || (f->x[9]>=16777216ull && held206<256))
+                        O2N_INFO("P316: hold %u bytes %lu used %lu",held206,f->x[9],*(const uint64_t *)(pool+24));
+                    f->x[11]=0;
+                    return;
+                }
+                if(sel){choice=sel;f->x[10]=sel;return;}
+            }
+            if ((uintptr_t)pool==__atomic_load_n(&sf_pool,__ATOMIC_RELAXED) &&
+                mask && f->cs[2] && f->cs[2]<=16777216 && f->x[10]<208) {
+                uint64_t need=f->x[9], first=f->x[10];
+                const uint8_t *nodes=*(const uint8_t *const *)(pool+0x868);
+                uint32_t count=*(const uint32_t *)(pool+12);
+                uintptr_t base=__atomic_load_n(&sf_reservation,__ATOMIC_ACQUIRE);
+                /* Record alternatives before split. Offsets biased by one to include zero.
+                   Inspect at most eight nodes per bin. Never change the free list. */
+                if(nodes && count>=192 && count<=1024 && need>=65536 &&
+                   *(const uint64_t *)(pool+16)==(200ull<<20)){
+                    const uint64_t span=200ull<<20;
+                    for(unsigned bin=first;bin<=204;bin++){
+                        if(!(mask&(1ull<<(bin>>3))) ||
+                           !(pool[0x28+(bin>>3)]&(1u<<(bin&7)))) continue;
+                        unsigned idx=*(const uint32_t *)(pool+0x68+4*bin);
+                        for(unsigned depth=0;depth<8 && idx<count;depth++){
+                            const SfBlock *b=(const SfBlock *)nodes+idx;
+                            uint64_t pos=b->off,len=b->size;
+                            if(pos>=span || len>span-pos || !len)break;
+                            if(len>=need){
+                                if(f->cs[2]<=2097152 && need>=f->cs[2] && need-f->cs[2]<=65536 &&
+                                   pos>=(16ull<<20) && pos<(144ull<<20) && len>=2*need &&
+                                   pos+len-need>=(145ull<<20) && b->prev<count) pos+=len-need;
+                                unsigned *best=depth?&pending.behind:&pending.head;
+                                uint64_t gap=pos>span-pos-need?pos:span-pos-need;
+                                if(!*best || (gap>*best-1 && gap>span-(*best-1)-need)) *best=(unsigned)pos+1;
+                                pending.seen++;
+                            }
+                            if(b->free_next==idx)break;
+                            idx=b->free_next;
+                            if(depth==7 && idx<count)pending.short_list++;
+                        }
+                    }
+                }
+                /* Rank only candidates the native allocator can select by class.
+                   Prefer the furthest edge for the observed long-lived size.
+                   Preserve normal search on no usable candidate. */
+                if ((f->cs[2]==1400320 || f->cs[2]==1400832 || f->cs[2]==351744 || f->cs[2]==512 || f->cs[2]==2798592) &&
+                    need==f->cs[2]+65536 && nodes && count>=192 && count<=1024 &&
+                    *(const uint64_t *)(pool+16)==(200ull<<20)) {
+                    uint64_t best=47ull<<20;
+                    unsigned pick=0;
+                    uint64_t dst=0;
+                    for(unsigned bin=first;bin<=204;bin++) {
+                        if (!(mask&(1ull<<(bin>>3))) ||
+                            !(pool[0x28+(bin>>3)]&(1u<<(bin&7)))) continue;
+                        unsigned idx=*(const uint32_t *)(pool+0x68+4*bin);
+                        if(idx>=count)continue;
+                        const SfBlock *b=(const SfBlock *)nodes+idx;
+                        uint64_t pos=b->off, len=b->size, span=200ull<<20;
+                        if(pos>=span || len<need || len>span-pos)continue;
+                        if(f->cs[2]<=2097152 && pos>=(16ull<<20) && pos<(144ull<<20) && len>=2*need &&
+                           pos+len-need>=(145ull<<20) && b->prev<count) pos+=len-need;
+                        uint64_t gap=pos>span-pos-need?pos:span-pos-need;
+                        if(gap>best){best=gap;pick=bin;dst=pos;}
+                    }
+                    if(f->cs[2]==512) {
+                        if(best<(182ull<<20)) pick=0;
+                        if(pick) {
+                            static unsigned tiny;
+                            unsigned t=__atomic_add_fetch(&tiny,1,__ATOMIC_RELAXED);
+                            if(t<=4 || !(t%128))
+                                O2N_INFO("P316: tiny %u first %lu bin %u dst %lu",t,first,pick,dst);
+                        }
+                    }
+                    if(pick && best<(144ull<<20)) {
+                        static unsigned fallback;
+                        unsigned n=__atomic_add_fetch(&fallback,1,__ATOMIC_RELAXED);
+                        if(n<=3 || !(n%100))
+                            O2N_INFO("P316: fallback %u bin %u pos %lu side %lu",n,pick,dst,best);
+                    }
+                    static unsigned ranked,missed;
+                    unsigned hit=__atomic_add_fetch(pick?&ranked:&missed,1,__ATOMIC_RELAXED);
+                    if(hit<=3 || !(hit%50))
+                        O2N_INFO("P316: rank %u bin %u dst %lu used %lu",hit,pick,dst,
+                                 *(const uint64_t *)(pool+24));
+                    /* Before the first large grant, avoid a single long-lived
+                       allocation splitting the pool into two undersized halves. */
+                    if (pick && f->cs[2]==1400320 && best<134283264ull+(4ull<<20) &&
+                        !__atomic_load_n(&large_gives,__ATOMIC_RELAXED)) {
+                        static SfDefer delay;
+                        if (sf_defer(&delay,dst,*(const uint64_t *)(pool+24))) {
+                            unsigned seq=delay.total;
+                            if (!(seq&(seq-1)) || delay.same==256 ||
+                                (delay.same==1 && delay.changes<=24))
+                                O2N_INFO("P316: central defer %u dst %lu gap %lu same %u changes %u",
+                                         seq,dst,best,delay.same,delay.changes);
+                            pending=(View){0};
+                            f->x[11]=0;
+                            return;
+                        }
+                    }
+                    if(pick && f->cs[2]!=1400320 && f->cs[2]!=512) {
+                        static unsigned extra[2];
+                        unsigned hits=__atomic_add_fetch(&extra[f->cs[2]==351744],1,__ATOMIC_RELAXED);
+                        if(hits<=2 || !(hits%128))
+                            O2N_INFO("P316: extra %u raw %lu first %lu picked %u pos %lu",hits,f->cs[2],first,pick,dst);
+                    }
+                    if(pick){choice=pick; f->x[10]=pick;goto sf_done; }
+                }
+                unsigned rejected=0;
+                for(unsigned level=first>>3;nodes && level<=25;level++) {
+                    if (!(mask & (1ull<<level))) continue;
+                    unsigned bits=pool[0x28+level];
+                    while(bits) {
+                        unsigned bin=level*8+__builtin_ctz(bits);
+                        bits&=bits-1;
+                        if(bin<first) continue;
+                        unsigned idx=*(const uint32_t *)(pool+0x68+4*bin);
+                        if(idx>=count) goto sf_done;
+                        const uint64_t *node=(const uint64_t *)(nodes+32ull*idx);
+                        if(node[1]<need || node[1]>(202ull<<20)) goto sf_done;
+                        uint64_t off=node[0];
+                        if(base && off>=base && off-base<(202ull<<20)) off-=base;
+                        if(off>(202ull<<20)) goto sf_done;
+                        if(off+need<=(47ull<<20) || off>=(145ull<<20)) {
+                            if (rejected) {
+                                f->x[10]=bin;
+                                __atomic_add_fetch(&sf_moves,1,__ATOMIC_RELAXED);
+                            }
+                            goto sf_done;
+                        }
+                        if(!rejected++)__atomic_add_fetch(&sf_interior,1,__ATOMIC_RELAXED);
+                    }
+                }
+            }
+sf_done:
+            if (f->cs[2]==134217728ull) {
+                static unsigned sf_sample;
+                if(!(__atomic_fetch_add(&sf_sample,1,__ATOMIC_RELAXED)%300))
+                    O2N_INFO("P316: edges moves %u interior %u allocator %u",__atomic_load_n(&sf_moves,__ATOMIC_RELAXED),__atomic_load_n(&sf_interior,__ATOMIC_RELAXED),(unsigned)((uintptr_t)pool==__atomic_load_n(&sf_pool,__ATOMIC_RELAXED)));
+                unsigned top=mask?63u-__builtin_clzll(mask):0;
+                unsigned sub=mask?pool[0x28+top]:0;
+                unsigned bin=sub?(top*8+31u-__builtin_clz(sub)):0;
+                uint64_t need=f->x[9],old=f->x[10],head=0;
+                if (bin && bin<512) {
+                    int idx=*(const int32_t *)(pool+0x68+4*bin);
+                    const uint8_t *nodes=*(const uint8_t *const *)(pool+0x868);
+                    if (nodes && idx>=0 && (unsigned)idx<*(const uint32_t *)(pool+12))
+                        head=*(const uint64_t *)(nodes+32ull*(unsigned)idx+8);
+                }
+                bool fit=old==201 && bin==200 && need>=134217728ull && need<=(144ull<<20) &&
+                    head>=need && head<(144ull<<20);
+                if (fit) f->x[10]=200;
+                static unsigned seen;
+                unsigned n=__atomic_add_fetch(&seen,1,__ATOMIC_RELAXED);
+                /* Walk physical neighbours while the allocator owns its lock.
+                   Class heads alone omit equal-size holes. No metadata edits. */
+                uint64_t used=*(const uint64_t *)(pool+24);
+                static unsigned light, blocked, mid, firstlate, peak;
+                if ((uintptr_t)pool==__atomic_load_n(&sf_pool,__ATOMIC_RELAXED) &&
+                    used>0 && bin && bin<208 &&
+                    ((used==1531904 && !__atomic_exchange_n(&blocked,1,__ATOMIC_RELAXED)) ||
+                     (used<=(5ull<<20) && __atomic_fetch_add(&light,1,__ATOMIC_RELAXED)<3) ||
+                     (n>=5 && used==38378496 && !__atomic_exchange_n(&mid,1,__ATOMIC_RELAXED)) ||
+                     (n>=5 && used>(5ull<<20) && used<=209715200-need &&
+                      !__atomic_exchange_n(&firstlate,1,__ATOMIC_RELAXED)) ||
+                     (n>=5 && head>=need && !__atomic_exchange_n(&peak,1,__ATOMIC_RELAXED)))) {
+                    const uint8_t *nodes=*(const uint8_t *const *)(pool+0x868);
+                    uint32_t cap=*(const uint32_t *)(pool+12);
+                    uint32_t j=*(const uint32_t *)(pool+0x68+4*bin);
+                    unsigned k=0;
+                    while(nodes && j<cap && k++<128) {
+                        const uint32_t *a=(const uint32_t *)(nodes+32ull*j);
+                        if(a[6]==0xffffffffu)break;
+                        j=a[6];
+                    }
+                    uint64_t start=0,total=0,live=0; unsigned rows=0;
+                    while(nodes && j<cap && k<=128 && rows<128) {
+                        const uint64_t *a=(const uint64_t *)(nodes+32ull*j);
+                        uint64_t len=a[1]&0x7fffffffffffffffull;
+                        if(!rows)start=a[0];
+                        if(a[0]-start!=total || !len || len>(202ull<<20)-total)break;
+                        if(a[1]>>63) {
+                            live+=len;
+                            if (pool_tag<8 && j<1024 && rows<128) {
+                                Origin o=origin[j];
+                                View v=o.view;
+                                O2N_INFO("P316: view %u idx %u head1 %u behind1 %u seen %u cut %u",
+                                         n,j,v.head,v.behind,v.seen,v.short_list);
+                                O2N_INFO("P316: origin %u idx %u off %lu raw %lu align %lu need %lu split %u first %u pick %u match %u pool %u",
+                                    n,j,(uint64_t)o.off,o.raw,o.align,(uint64_t)o.need,o.split,o.first,o.choice,
+                                    (unsigned)(o.off==a[0] && o.need==len),pool_tag);
+                            }
+                            if(rows<128) O2N_INFO("P316: live try %u off %lu bytes %lu",n,total,len);
+                        }
+                        rows++; total+=len; j=((const uint32_t *)a)[7];
+                    }
+                    O2N_INFO("P316: map try %u rows %u span %lu live %lu used %lu end %u",n,rows,total,live,used,(unsigned)(j==0xffffffffu));
+                }
+                if(n<=12 || !(n%150) || fit)
+                    O2N_INFO("P316: big %u used %lu need %lu class %lu top %u head %lu fit %u",n,
+                      *(const uint64_t *)(pool+24),need,old,bin,head,(unsigned)fit);
+            }
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb451408")) {
+            uint32_t raw=*(uint32_t *)((uintptr_t)(f+1)+16);
+            f->x[2]=36726;
+            static unsigned seen;
+            if(__atomic_fetch_add(&seen,1,__ATOMIC_RELAXED)<3)
+                O2N_INFO("P316: dynres 8 raw %x",raw);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb451434")) {
+            uint32_t raw=*(uint32_t *)((uintptr_t)(f+1)+16);
+            f->x[2]=27894;
+            static unsigned seen;
+            if(__atomic_fetch_add(&seen,1,__ATOMIC_RELAXED)<3)
+                O2N_INFO("P316: dynres 9 raw %x",raw);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb451464")) {
+            uint32_t raw=*(uint32_t *)((uintptr_t)(f+1)+16);
+            f->x[2]=61429;
+            static unsigned seen;
+            if(__atomic_fetch_add(&seen,1,__ATOMIC_RELAXED)<3)
+                O2N_INFO("P316: dynres 10 raw %x",raw);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb451504")) {
+            uint32_t raw=*(uint32_t *)((uintptr_t)(f+1)+16);
+            if (raw==0x3f400000u) {
+                raw=sf_graphics.floor_bits;
+                *(uint32_t *)((uintptr_t)(f+1)+16)=raw;
+            }
+            f->x[2]=6693;
+            static unsigned seen;
+            if(__atomic_fetch_add(&seen,1,__ATOMIC_RELAXED)<3)
+                O2N_INFO("P316: dynres 12 raw %x",raw);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb451530")) {
+            uint32_t raw=*(uint32_t *)((uintptr_t)(f+1)+16);
+            if (raw==0x3f400000u) {
+                raw=sf_graphics.floor_bits;
+                *(uint32_t *)((uintptr_t)(f+1)+16)=raw;
+            }
+            f->x[2]=34247;
+            static unsigned seen;
+            if(__atomic_fetch_add(&seen,1,__ATOMIC_RELAXED)<3)
+                O2N_INFO("P316: dynres 13 raw %x",raw);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb45155c")) {
+            uint32_t raw=*(uint32_t *)((uintptr_t)(f+1)+16);
+            f->x[2]=65122;
+            static unsigned seen;
+            if(__atomic_fetch_add(&seen,1,__ATOMIC_RELAXED)<3)
+                O2N_INFO("P316: dynres 14 raw %x",raw);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb451494")) {
+            uint32_t raw=*(uint32_t *)((uintptr_t)(f+1)+16);
+            f->x[8]+=0xc60;
+            static unsigned seen;
+            if(__atomic_fetch_add(&seen,1,__ATOMIC_RELAXED)<3)
+                O2N_INFO("P316: dynres 11 raw %x",raw);
+            return;
+        }
+        if (!o2n_strcmp(loc,"main+0xb4515b0")) {
+            uint32_t raw=*(uint32_t *)((uintptr_t)(f+1)+16);
+            f->x[8]=*(uint64_t *)((uintptr_t)(f+1)+24);
+            static unsigned seen;
+            if(__atomic_fetch_add(&seen,1,__ATOMIC_RELAXED)<3)
+                O2N_INFO("P316: dynres 15 raw %x",raw);
+            return;
+        }
+        bool loop = !o2n_strcmp(loc, "main+0xbe2e880");
+        if (loop || !o2n_strcmp(loc, "main+0xbe2fcb4")) {
+            r[0] = (uint32_t)f->cs[loop ? 2 : 4];
+            O2N_INFO("P316: %s result %d", loc, (int32_t)r[0]);
+            return;
+        }
         char where[48];
         o2n_gate_describe(caller_of(f), where, sizeof(where));
         O2N_INFO("game called svcExitProcess (caller %s); backtrace:", where);
@@ -2073,6 +2789,55 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         int32_t v = vcore_get();
         if (v >= 0) {
             r[0] = (uint32_t)v;
+        }
+        break;
+    }
+    case 0x12: /* ClearEvent */
+    case 0x17: { /* ResetSignal */
+        uint32_t rc;
+        if (o2n_opus_clear((uint32_t)r[0], n == 0x17, &rc)) {
+            r[0] = rc;
+        } else {
+            o2n_svc_invoke(r, n);
+        }
+        break;
+    }
+    case 0x15: /* CreateTransferMemory */
+        limited_call(0x15, in, r);
+        if (!r[0] && in[3] == 3) {
+            o2n_opus_transfer((uint32_t)r[1], in[1], in[2]);
+        }
+        break;
+    case 0x18: { /* WaitSynchronization: only slice waits with Opus handles. */
+        const Handle *list=(const Handle *)(uintptr_t)in[1];
+        unsigned count=(unsigned)in[2];
+        if (!count || count>64 || !o2n_gate_readable(in[1], count*4)) {
+            o2n_svc_invoke(r,n);
+            break;
+        }
+        int ready=o2n_opus_ready(list,count);
+        if (ready==-2) {
+            o2n_svc_invoke(r,n);
+            break;
+        }
+        uint64_t start=armGetSystemTick();
+        int64_t timeout=(int64_t)in[3];
+        for (;;) {
+            int32_t idx=-1;
+            uint64_t elapsed=armTicksToNs(armGetSystemTick()-start);
+            int64_t left=timeout<0 ? 1000000 : (elapsed>=(uint64_t)timeout?0:timeout-(int64_t)elapsed);
+            Result rc=svcWaitSynchronization(&idx,list,count,ready>=0?0:(left>1000000?1000000:left));
+            if (rc && rc!=KERNELRESULT(TimedOut)) { r[0]=rc; break; }
+            ready=o2n_opus_ready(list,count);
+            if (!rc || ready>=0) {
+                r[0]=0;
+                r[1]=(uint32_t)(ready>=0 && (rc || ready<idx)?ready:idx);
+                break;
+            }
+            if (timeout>=0 && armTicksToNs(armGetSystemTick()-start)>=(uint64_t)timeout) {
+                r[0]=rc;
+                break;
+            }
         }
         break;
     }
@@ -2216,9 +2981,6 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
                          n, (unsigned long)in[1], (unsigned long)in[2]);
             }
         }
-        break;
-    case 0x15: /* CreateTransferMemory(-, addr, size, perm) */
-        limited_call(0x15, in, r);
         break;
     case 0x14: /* UnmapSharedMemory(handle, addr, size) */
         if (in[1] && __atomic_load_n(&g_o2n_hid_shmem, __ATOMIC_RELAXED) == in[1]) {

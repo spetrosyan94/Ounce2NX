@@ -91,11 +91,16 @@ void o2n_logfile_pump(void)
         sink(NULL, line, (size_t)n);
         g_dropped_seen = dropped;
     }
+    extern uint32_t sf_writers, sf_write_seq;
+    __atomic_add_fetch(&sf_writers,1,__ATOMIC_RELAXED);
+    __atomic_add_fetch(&sf_write_seq,1,__ATOMIC_RELAXED);
     size_t lines = o2n_log_drain(sink, NULL);
     if (g_file && lines) {
         fflush(g_file);
         fsync(fileno(g_file));
     }
+
+    __atomic_sub_fetch(&sf_writers,1,__ATOMIC_RELAXED);
     __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
 }
 

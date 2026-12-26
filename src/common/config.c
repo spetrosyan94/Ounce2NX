@@ -72,6 +72,11 @@ void o2n_config_defaults(O2nConfig *cfg)
        dynamic resolution down to 640x360, the game told handheld mode also
        in a docked console. The upscaler and the performance profile come
        from the game's profile (o2n_config_game_defaults). */
+    cfg->sf_width = 1;
+    cfg->sf_drs = 2;
+    cfg->sf_fsr = 1;
+    cfg->sf_fg = 1;
+    cfg->sf_shadow = 0;
     cfg->version = O2N_CONFIG_VERSION;
     cfg->log_level = O2N_LOG_INFO;
     cfg->console_mode = O2N_CONSOLE_HANDHELD;
@@ -668,6 +673,24 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
         } else if (strcmp(key, "dynamic") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->dynamic = i == 1;
             cfg->dynamic_set = true;
+        } else if (strcmp(key, "sf_width") == 0) {
+            if (!strcmp(val, "832")) cfg->sf_width = 0;
+            if (!strcmp(val, "896")) cfg->sf_width = 1;
+            if (!strcmp(val, "928")) cfg->sf_width = 2;
+        } else if (strcmp(key, "sf_drs") == 0) {
+            if (!strcmp(val, "off")) cfg->sf_drs = 0;
+            if (!strcmp(val, "87.5")) cfg->sf_drs = 1;
+            if (!strcmp(val, "93.75")) cfg->sf_drs = 2;
+        } else if (strcmp(key, "sf_fsr") == 0) {
+            if (!strcmp(val, "off")) cfg->sf_fsr = 0;
+            if (!strcmp(val, "on")) cfg->sf_fsr = 1;
+        } else if (strcmp(key, "sf_fg") == 0) {
+            if (!strcmp(val, "off")) cfg->sf_fg = 0;
+            if (!strcmp(val, "on") || !strcmp(val, "gameplay")) cfg->sf_fg = 1;
+            if (!strcmp(val, "full")) cfg->sf_fg = 2;
+        } else if (strcmp(key, "sf_shadow") == 0) {
+            if (!strcmp(val, "1024")) cfg->sf_shadow = 0;
+            if (!strcmp(val, "1536")) cfg->sf_shadow = 1;
         } else if (strcmp(key, "texture_size") == 0 && parse_texture_size(val, &u32)) {
             cfg->texture_size = u32;
             cfg->texture_size_set = true;
@@ -859,6 +882,26 @@ static void config_lines(const O2nConfig *cfg, Lines *l)
     /* What the game's profile decides has a line only when it is set. */
     put(l, cfg->render_set, "render", "%ux%u", cfg->render_w, cfg->render_h);
     put(l, cfg->upscaling_set, "upscaling", "%s", cfg->upscaling[0] ? cfg->upscaling : "none");
+    {
+        static const char *const values[] = {"832", "896", "928"};
+        put(l, cfg->sf_width != 1, "sf_width", "%s", values[cfg->sf_width < 3 ? cfg->sf_width : 1]);
+    }
+    {
+        static const char *const values[] = {"off", "87.5", "93.75"};
+        put(l, cfg->sf_drs != 2, "sf_drs", "%s", values[cfg->sf_drs < 3 ? cfg->sf_drs : 2]);
+    }
+    {
+        static const char *const values[] = {"off", "on"};
+        put(l, cfg->sf_fsr != 1, "sf_fsr", "%s", values[cfg->sf_fsr < 2 ? cfg->sf_fsr : 1]);
+    }
+    {
+        static const char *const values[] = {"off", "on", "full"};
+        put(l, cfg->sf_fg != 1, "sf_fg", "%s", values[cfg->sf_fg < 3 ? cfg->sf_fg : 1]);
+    }
+    {
+        static const char *const values[] = {"1024", "1536"};
+        put(l, cfg->sf_shadow != 0, "sf_shadow", "%s", values[cfg->sf_shadow < 2 ? cfg->sf_shadow : 0]);
+    }
     put(l, cfg->dynamic_set, "dynamic", "%s", k_onoff[cfg->dynamic ? 1 : 0]);
     put(l, cfg->floor_set, "dynamic_floor", "%ux%u", cfg->floor_w, cfg->floor_h);
     if (cfg->texture_size) {

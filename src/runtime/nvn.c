@@ -3804,6 +3804,7 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
     h->warned = false;
     h->cmdmem = false;
     h->mixed = false;
+    h->sf_shader_kib = 0;
     h->vp = NULL;
     h->alias = 0;
     h->alias_off = 0;
@@ -4269,6 +4270,9 @@ static uint32_t tex_cut(const NvnTex *t, const DkImageLayout *full, uint64_t *sk
     uint32_t h = (uint32_t)(t->height > 0 ? t->height : 1);
     uint32_t side = w > h ? w : h;
     uint32_t lim = tex_limit(w, h);
+    if (lim == 512 && w == 2048 && h == 2048 && t->format == 0x4e &&
+        t->levels == 12 && !t->flags && t->pool && t->pool->slot == 4)
+        lim = 2048;
     if (!lim || side <= lim || t->target != NVN_TARGET_2D || t->levels < 2 ||
         t->samples > 1 || !f || !f->image || !p || !p->mem || t->off < 0) {
         return 0;
@@ -4402,10 +4406,31 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     rec.slot = (uint32_t)c.a[0];
     nocpu_pend_bind(pend, rec.slot);
     rec.storage_size = c.a[1];
+    if(rec.target==NVN_TARGET_3D && rec.pool){
+        static unsigned samples;
+        unsigned n=__atomic_add_fetch(&samples,1,__ATOMIC_RELAXED);
+        if(n<=96 || !(n%500))
+            O2N_INFO("P316: volume %u slot %u dim %ux%ux%u fmt %x flags %x pool %u cut %u bytes %lu",
+            n,rec.slot,rec.width,rec.height,rec.depth,rec.format,rec.flags,rec.pool->slot,(unsigned)rec.cut,(unsigned long)rec.storage_size);
+    }
+
+    if (rec.width == 2048 && rec.height == 2048 && rec.format == 0x4e &&
+        rec.levels == 12 && !rec.flags && rec.pool && rec.pool->slot == 4)
+        O2N_INFO("P316: detail BC7 slot %u cut %u skip %lu storage %lu",
+                 rec.slot, (unsigned)rec.cut, (unsigned long)skip, (unsigned long)rec.storage_size);
+    if (rec.width==8192 && rec.height==4096 && rec.pool)
+        O2N_INFO("P316: giant fmt %x levels %d pool %u layout %u cut %u skip %lu storage %lu",
+                 rec.format,rec.levels,rec.pool->slot,(unsigned)rec.has_layout,
+                 (unsigned)rec.cut,(unsigned long)skip,(unsigned long)rec.storage_size);
     rec.gpu = c.a[2];
     o2n_memcpy(t, &rec, sizeof(rec));
     /* Converted first, so the watch keeps the converted bytes as its
        reference. */
+    if (rec.width>=256 && rec.height>=128 && rec.levels<=2 && rec.pool && !(rec.flags & NVN_TEX_COMPRESSIBLE)) {
+        static unsigned samples;
+        if (__atomic_fetch_add(&samples,1,__ATOMIC_RELAXED)<350)
+            O2N_INFO("P316: UI candidate %u fmt %x dim %dx%d levels %d pool %u flags %x layout %u",rec.slot,rec.format,rec.width,rec.height,rec.levels,rec.pool->slot,rec.flags,(unsigned)rec.has_layout);
+    }
     bool watched = pkg_watched(&rec);
     if (raw_add(&rec, watched, skip) && watched) {
         raw_init(&rec, skip);

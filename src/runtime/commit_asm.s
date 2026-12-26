@@ -762,7 +762,16 @@ __wrap___libnx_exception_entry:
     oom_wait
     b       93b
 88: mov     w0, #-1                 /* resumed below with nothing mapped */
-95: mov     w6, w0
+95: cbz     w0, .Lsf_ok
+    cmn     w0, #1                  /* retry is not a map failure */
+    b.eq    .Lsf_ok
+    adrp    x4, sf_fault_record
+    add     x4, x4, :lo12:sf_fault_record
+    ldp     x5, x6, [sp, #0x60]
+    stp     x5, x6, [x4]
+    str     w0, [x4, #16]
+.Lsf_ok:
+    mov     w6, w0
     ldp     x9, x10, [sp, #0x10]    /* the SVC return cleared x8..x17 */
     ldp     x11, x12, [sp, #0x20]
     ldp     x13, x14, [sp, #0x30]

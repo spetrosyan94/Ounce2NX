@@ -179,6 +179,13 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
     O2N_ERR("crash #%u on thread %lu: %s (desc 0x%x, esr 0x%x) at %s, lr %s, far 0x%lx", n,
             (unsigned long)tid, ec_name(ec), ctx->error_desc, ctx->esr, pc, lr,
             (unsigned long)ctx->far.x);
+    extern volatile uint64_t sf_fault_record[3];
+    u64 sf_total=0,sf_used=0;
+    svcGetInfo(&sf_total,InfoType_TotalMemorySize,CUR_PROCESS_HANDLE,0);
+    svcGetInfo(&sf_used,InfoType_UsedMemorySize,CUR_PROCESS_HANDLE,0);
+    O2N_ERR("P316: CPU chunk 0x%lx rc 0x%lx visitWaits %lu same %u freeKiB %lu",
+            sf_fault_record[0],sf_fault_record[2],sf_fault_record[1],
+            (unsigned)((ctx->far.x & ~65535ull)==sf_fault_record[0] && sf_fault_record[2]),(sf_total-sf_used)>>10);
     /* A fault in the lazy heap that the exception entry passed on. */
     bool out_of_memory = false;
     if (ec == 0x24 && (ctx->esr & 0x3c) == 0x04 && o2n_commit_inside(&g_o2n_commit, ctx->far.x)) {

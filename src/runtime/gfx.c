@@ -1,3 +1,4 @@
+#include "output.h"
 #include "o2n/gfx.h"
 #include "o2n/s2only.h"
 
@@ -7,6 +8,7 @@
 #include <switch/result.h>
 
 #include "o2n/gate.h"
+#include "o2n/giveback.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
 #include "o2n/util.h"
@@ -424,9 +426,12 @@ enum {
     H_VI_BUFFER_MAX,
     H_VI_SWAP_EXT,
     H_VI_VSYNC_EVENT,
+    H_VI_LATEST_FRAME,
+    H_VI_FRAME_HISTORY,
     H_VI_CREATE_LAYER_SIZE,
     H_VI_CREATE_LAYER_SETTINGS,
     H_IMPLEMENTED,
+    H_OUTPUT_ERROR = O2N_HOOK_TABLE_MAX - 3, H_OUTPUT_STATS, H_OUTPUT_GAIN,
 };
 
 static uint64_t g_called[(O2N_HOOK_TABLE_MAX + 63) / 64];
@@ -663,6 +668,8 @@ typedef struct {
 static Handle_ g_display = {0x4F32444Fu};
 static Handle_ g_layer = {0x4F32434Cu};
 static uint32_t g_vi_users, g_display_opens;
+#include "vi_frame.h"
+static O2nViHistory g_history;
 static bool g_layer_taken;
 
 static void hk_vi_initialize(void)
@@ -760,6 +767,258 @@ static uint32_t hk_vi_vsync_event(void *ev, const void *display)
     return 0;
 }
 
+/* A single hardware output with an optional, independently paced virtual
+   companion (no second speaker endpoint on this machine). The SDK writes
+   planar float frames. Keep all libnx calls and DMA buffers on the service
+   side. Never pass a guest buffer or a stack request through the mailbox. */
+typedef struct {
+    void *owner, *event;
+    unsigned state, channels, capacity;
+    uint64_t until;
+} OutputStream;
+
+static OutputStream g_primary, g_aux;
+static uint64_t g_destroy_event;
+static O2nOutputRequest g_output;
+static bool g_output_busy;
+
+void o2n_gfx_enable_audio(uint64_t destroy_event)
+{
+    g_destroy_event = destroy_event;
+}
+
+static OutputStream *output_find(void *owner)
+{
+    if (!owner) {
+        return NULL;
+    }
+    if (__atomic_load_n(&g_primary.owner, __ATOMIC_ACQUIRE) == owner) {
+        return &g_primary;
+    }
+    return __atomic_load_n(&g_aux.owner, __ATOMIC_ACQUIRE) == owner ? &g_aux : NULL;
+}
+
+static bool output_enter(void)
+{
+    /* A timed-out request can still be executing on the service thread. */
+    if (o2n_gfx_stuck()) {
+        return false;
+    }
+    return !__atomic_exchange_n(&g_output_busy, true, __ATOMIC_ACQUIRE);
+}
+
+static void output_leave(void)
+{
+    if (!o2n_gfx_stuck()) {
+        __atomic_store_n(&g_output_busy, false, __ATOMIC_RELEASE);
+    }
+}
+
+static uint32_t output_call(O2nOutputOp op)
+{
+    static uint64_t sf_rpc_begin, sf_rpc_total, sf_rpc_max, sf_rpc_outside, sf_rpc_end;
+    static unsigned sf_rpc_count,sf_rpc_writes,sf_rpc_slow;
+    uint64_t sf_rpc_t = armGetSystemTick();
+    if (!sf_rpc_begin) sf_rpc_begin=sf_rpc_t;
+    if (sf_rpc_end && sf_rpc_t-sf_rpc_end>sf_rpc_outside) sf_rpc_outside=sf_rpc_t-sf_rpc_end;
+    g_output.op = op;
+    extern bool sf_audio_submit(O2nOutputRequest *,uint32_t *);
+    uint32_t rc;
+    if (!sf_audio_submit(&g_output,&rc))
+        rc=o2n_gfx_run(o2n_output_service, &g_output, O2N_GFX_OPEN_TIMEOUT_MS);
+    sf_rpc_end=armGetSystemTick();
+    uint64_t sf_rpc_dt=sf_rpc_end-sf_rpc_t;
+    sf_rpc_total+=sf_rpc_dt;
+    if(sf_rpc_dt>sf_rpc_max) sf_rpc_max=sf_rpc_dt;
+    sf_rpc_slow+=sf_rpc_dt>=192000;
+    ++sf_rpc_count;
+    if(op==O2N_OUT_WRITE && !(++sf_rpc_writes%128)) {
+        O2N_INFO("P316: sound_rpc %u span %lu calls %u busy %lu max_us %lu outside_us %lu slow %u",sf_rpc_writes,(sf_rpc_end-sf_rpc_begin)/19200,sf_rpc_count,sf_rpc_total/19200,sf_rpc_max*10/192,sf_rpc_outside*10/192,sf_rpc_slow);
+        sf_rpc_total=sf_rpc_max=sf_rpc_outside=0;
+        sf_rpc_count=sf_rpc_slow=0;
+        sf_rpc_begin=sf_rpc_end;
+    }
+    if (rc==RC_TIMED_OUT) __atomic_store_n(&g_stuck,true,__ATOMIC_RELEASE);
+    if (rc && first_call(H_OUTPUT_ERROR)) {
+        O2N_ERR("audio: audout operation %u failed (0x%x)", op, rc);
+    }
+    return rc;
+}
+
+static uint32_t output_open_event(void **owner, void *ev, void *work, uint64_t bytes,
+                                  const char *name, const O2nOutputFormat *f, int n, int threshold)
+{
+    (void)name;
+    if (!g_destroy_event || !g_attach_event || !owner || !ev || !work || !bytes ||
+        !o2n_output_supported(f, n) || threshold < 0 || threshold > n || !output_enter()) {
+        return o2n_s2_audio_open_stream();
+    }
+    uint32_t rc = 0xa99;
+    if (!g_primary.owner && !output_find(owner)) {
+        g_output.capacity = n;
+        rc = output_call(O2N_OUT_OPEN);
+        if (!rc) {
+            ((AttachEventFn)(uintptr_t)g_attach_event)(ev, g_output.event, true, 1);
+            g_primary.event = ev;
+            g_primary.capacity = n;
+            g_primary.channels = f->channels;
+            g_primary.state = 1;
+            *owner = work;
+            __atomic_store_n(&g_primary.owner, owner, __ATOMIC_RELEASE);
+            O2N_INFO("audio: audout stereo, %u input channels, %d frames, threshold %d",
+                     f->channels, n, threshold);
+        }
+    }
+    output_leave();
+    return rc;
+}
+
+static uint32_t output_open(void **owner, void *work, uint64_t bytes, const char *name,
+                            const O2nOutputFormat *f, int n)
+{
+    (void)name;
+    if (!g_destroy_event || !owner || !work || !bytes || !o2n_output_supported(f, n) ||
+        !output_enter()) {
+        return o2n_s2_audio_open_stream();
+    }
+    uint32_t rc = 0xa99;
+    if (g_primary.owner && !g_aux.owner && !output_find(owner)) {
+        g_aux.capacity = n;
+        g_aux.channels = f->channels;
+        g_aux.until = 0;
+        g_aux.state = 1;
+        *owner = work;
+        __atomic_store_n(&g_aux.owner, owner, __ATOMIC_RELEASE);
+        O2N_INFO("audio: auxiliary virtual output timed without playback");
+        rc = 0;
+    }
+    output_leave();
+    return rc;
+}
+
+static unsigned output_state(void *owner)
+{
+    OutputStream *s = output_find(owner);
+    return s ? __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) : 0;
+}
+
+static void output_control(void **owner, O2nOutputOp op)
+{
+    if (!output_enter()) {
+        return;
+    }
+    OutputStream *s = output_find(owner);
+    if (s && (s == &g_aux || !output_call(op))) {
+        if (op == O2N_OUT_CLOSE) {
+            if (s->event) {
+                ((void (*)(void *))(uintptr_t)g_destroy_event)(s->event);
+            }
+            *owner = NULL;
+            __atomic_store_n(&s->owner, NULL, __ATOMIC_RELEASE);
+        } else if (op == O2N_OUT_PURGE) {
+            s->until = 0;
+        } else {
+            __atomic_store_n(&s->state, op == O2N_OUT_START ? 2 : 1, __ATOMIC_RELEASE);
+        }
+    }
+    output_leave();
+}
+
+static void output_start(void **owner) { output_control(owner, O2N_OUT_START); }
+static void output_stop(void **owner) { output_control(owner, O2N_OUT_STOP); }
+static void output_close(void **owner) { output_control(owner, O2N_OUT_CLOSE); }
+static void output_purge(void **owner) { output_control(owner, O2N_OUT_PURGE); }
+
+static unsigned output_free(void *owner)
+{
+    if (!output_enter()) {
+        return 0;
+    }
+    OutputStream *s = output_find(owner);
+    unsigned free_frames = 0;
+    if (s == &g_aux) {
+        uint64_t now = armGetSystemTick();
+        uint64_t used = s->until > now ? (s->until - now + 399) / 400 : 0;
+        free_frames = used < s->capacity ? s->capacity - used : 0;
+    } else if (s && !output_call(O2N_OUT_QUERY)) {
+        free_frames = g_output.free_frames;
+    }
+    output_leave();
+    return free_frames;
+}
+
+static int output_write(void *owner, const uint32_t *src, int n)
+{
+    if (!src || n <= 0 || n > O2N_OUTPUT_FRAMES || !output_enter()) {
+        return 0;
+    }
+    OutputStream *s = output_find(owner);
+    int written = 0;
+    if (s == &g_aux) {
+        uint64_t now = armGetSystemTick();
+        uint64_t end = (s->until > now ? s->until : now) + 400u * n;
+        if (end <= now + 400u * s->capacity) {
+            s->until = end;
+            written = n;
+        }
+    } else if (s) {
+        o2n_output_convert(g_output.samples, src, n, s->channels);
+        if (s->channels==2 && n==512) {
+            static struct { uint64_t edge[2],inner[2],power; int prev[2][2]; unsigned blocks; } a;
+            const int16_t *v=g_output.samples;
+            for(unsigned k=0;k<2;k++) {
+                for(int j=0;j<n;j++) {
+                    int p[2]={v[2*j+k],v[2*((2*j+k)%512)+(2*j+k)/512]};
+                    a.power+=p[0]<0?-p[0]:p[0];
+                    for(unsigned b=0;b<2;b++) {
+                        int d=p[b]-a.prev[b][k];
+                        if(j) a.inner[b]+=d<0?-d:d;
+                        else if(a.blocks) a.edge[b]+=d<0?-d:d;
+                        a.prev[b][k]=p[b];
+                    }
+                }
+            }
+            if(++a.blocks==512) {
+                O2N_INFO("P316: PCM delta planar %lu/%lu interleaved %lu/%lu amplitude %lu",
+                    a.edge[0]/1022,a.inner[0]/523264,a.edge[1]/1022,a.inner[1]/523264,a.power/524288);
+                a.blocks=0;
+                a.power=a.edge[0]=a.inner[0]=a.edge[1]=a.inner[1]=0;
+            }
+        }
+        if (s->channels==2) {
+            for (int j=0;j<2*n;j++) g_output.samples[j]=o2n_output_pcm(src[j]);
+            static unsigned noted;
+            if(!noted++) O2N_INFO("P316: stereo interleaved float to PCM16, %d frames",n);
+        }
+        g_output.count = n;
+        if (!output_call(O2N_OUT_WRITE)) {
+            written = n;
+        }
+    }
+    output_leave();
+    return written;
+}
+
+/* The volume argument lives in s0. Keep unity gain and leave FP untouched. */
+static void output_gain(void)
+{
+    if (first_call(H_OUTPUT_GAIN)) {
+        O2N_INFO("audio: virtual stream gain fixed at unity");
+    }
+}
+
+typedef struct {
+    uint64_t counters[3];
+} OutputStats;
+
+static OutputStats output_stats(void)
+{
+    if (first_call(H_OUTPUT_STATS)) {
+        O2N_INFO("audio: virtual stream statistics unavailable");
+    }
+    return (OutputStats){0};
+}
+
 static void hk_vi_close_display(void *display)
 {
     FIRST_CALL(H_VI_CLOSE_DISPLAY);
@@ -795,6 +1054,7 @@ static uint32_t create_layer(void **out, void *display, const char *from)
     }
     O2N_INFO("%s: the application's Switch 1 layer", from);
     show_hook_colour(from);
+    o2n_vi_publish(&g_history, 0, 0);
     *out = &g_layer;
     return 0;
 }
@@ -851,6 +1111,30 @@ static uint32_t hk_vi_get_native_window(void **out, void *layer)
     *out = g_o2n_gfx.window;
     O2N_INFO("nn::vi::GetNativeWindow: 0x%lx", (unsigned long)(uintptr_t)g_o2n_gfx.window);
     return 0;
+}
+
+/* Adapted from P4rfa1t/Ounce2NX 0cfa813. Count guest window presents only. */
+/* The SDK normally delegates these queries to vi2. Its dispatch table
+   stays empty when the runtime owns the application layer. */
+static uint32_t hk_vi_latest_frame(uint64_t *out, const void *layer)
+{
+    FIRST_CALL(H_VI_LATEST_FRAME);
+    return o2n_vi_latest_frame(out, layer, &g_layer,
+                               __atomic_load_n(&g_layer_taken, __ATOMIC_ACQUIRE),
+                               __atomic_load_n(&g_history.number, __ATOMIC_RELAXED),
+                               RC_BAD_INPUT);
+}
+
+void o2n_gfx_vi_present(uint32_t number, uint64_t ticks)
+{
+    o2n_vi_publish(&g_history, number, ticks);
+}
+
+static int hk_vi_frame_history(void *out, int capacity, const void *layer)
+{
+    FIRST_CALL(H_VI_FRAME_HISTORY);
+    return o2n_vi_history(&g_history, out, capacity, layer, &g_layer,
+                          __atomic_load_n(&g_layer_taken, __ATOMIC_ACQUIRE));
 }
 
 /* The game declares that it can use variable refresh rate. The Switch 1 has
@@ -1013,6 +1297,50 @@ void o2n_hook_missing(uint32_t idx, uint64_t lr, uint64_t fp)
 #define FN(f) ((uint64_t)(uintptr_t)&(f))
 #define MISSING FN(o2n_hook_missing_entry)
 
+/* nn::os::FlushDataCache in the Star Fox SDK. A cache instruction on
+   an unbacked page faults in all 64 KiB. Keep the SDK TLS flag and barrier
+   while omitting only chunks known to have no physical storage. */
+static void hk_flush_data_cache(const void *addr, size_t size)
+{
+    if (!size) {
+        return;
+    }
+    uintptr_t tls;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tls));
+    volatile uint8_t *active = (volatile uint8_t *)(tls + 0x104);
+    uintptr_t a = (uintptr_t)addr & ~(uintptr_t)63, end = (uintptr_t)addr + size;
+    uint64_t skipped = 0;
+    *active = 1;
+    for (; a < end;) {
+        uintptr_t next = (a & ~(O2N_GB_CHUNK - 1)) + O2N_GB_CHUNK;
+        if (!next || next > end) {
+            next = end;
+        }
+        if (o2n_gb_is_out(&g_o2n_gb, a)) {
+            skipped += next - a;
+            a = next;
+        } else {
+            for (; a < next; a += 64) {
+                __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+            }
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    *active = 0;
+    if (size >= (1ull << 30)) {
+        O2N_INFO("FlushDataCache: %lu MiB, skipped %lu MiB without backing",
+                 (unsigned long)(size >> 20), (unsigned long)(skipped >> 20));
+    }
+}
+
+/* Star Fox v131072 checks this result explicitly at main+0xba54210.
+   Switch 1 lacks the camera graphics context. Do not create a device. */
+static uint32_t sf_camera_unavailable(void)
+{
+    O2N_INFO("P316: camera unsupported 0xdc4");
+    return 0xdc4;
+}
+
 const O2nHookDef g_o2n_gfx_hooks[] = {
     [H_INIT_GRAPHICS] = {"_ZN2nv18InitializeGraphicsEPvm", FN(hk_initialize_graphics)},
     [H_SET_ALLOCATOR] = {"_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_",
@@ -1061,12 +1389,41 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     [H_VI_VSYNC_EVENT] = {"_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7"
                           "DisplayE",
                           FN(hk_vi_vsync_event)},
+    [H_VI_LATEST_FRAME] = {"_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE",
+                           FN(hk_vi_latest_frame)},
+    [H_VI_FRAME_HISTORY] = {"_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE",
+                            FN(hk_vi_frame_history)},
+
     [H_VI_CREATE_LAYER_SIZE] = {"_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEii",
                                 FN(hk_vi_create_layer_size)},
     [H_VI_CREATE_LAYER_SETTINGS] = {"_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEPKNS0_21"
                                     "LayerCreationSettingsE",
                                     FN(hk_vi_create_layer_settings)},
 
+    {"_ZN2nn2os14FlushDataCacheEPKvm", FN(hk_flush_data_cache)},
+    {"_ZN2nn4chat3gsv10InitializeEv", FN(o2n_s2_chat_gsv_initialize)},
+    {"_ZN2nn4chat3gsv18OpenVirtualDisplayEPNS1_18VirtualDisplayTypeEPKc",
+     FN(o2n_s2_chat_display_open)},
+    {"_ZN2nn4chat3gsv19CloseVirtualDisplayEPNS1_18VirtualDisplayTypeE",
+     FN(o2n_s2_chat_display_close)},
+
+    {"_ZN2nn6camera10InitializeEv", FN(sf_camera_unavailable)},
+    {"_ZN2nn5audio29GetDefaultVirtualOutputDeviceEPNS0_15AudioDeviceNameE",
+     FN(o2n_s2_audio_default_device)},
+    {"_ZN2nn5audio24ListVirtualOutputDevicesEPNS0_15AudioDeviceNameEi",
+     FN(o2n_s2_audio_list_devices)},
+#define O2N_STREAM "_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeE"
+#define O2N_EVENT "PNS_2os11SystemEventE"
+#define O2N_FORMAT "PvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi"
+#define O2N_FLAGS "NS_4util10BitFlagSetILi32ENS0_16OutputStreamFlagEEE"
+    {O2N_STREAM O2N_FORMAT, FN(output_open)},
+    {O2N_STREAM O2N_FORMAT O2N_FLAGS, FN(output_open)},
+    {O2N_STREAM O2N_EVENT O2N_FORMAT "i", FN(output_open_event)},
+    {O2N_STREAM O2N_EVENT O2N_FORMAT "i" O2N_FLAGS, FN(output_open_event)},
+#undef O2N_FLAGS
+#undef O2N_FORMAT
+#undef O2N_EVENT
+#undef O2N_STREAM
     /* Switch 2 SDK features with no Switch 1 service (s2only.c): no GameShare
        guest, no Joy-Con 2 mouse sensor. Unhooked, their SDK code waits forever
        in sm for a service that is never registered, or sends hid commands
@@ -1179,9 +1536,21 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     {"_Z24nvnNativeImageInitializeP14NVNnativeImagePK21NVNnativeImageBuilder", MISSING},
     {"_Z22nvnNativeImageFinalizeP14NVNnativeImage", MISSING},
     {"_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage", MISSING},
+#define O2N_OUT "PNS0_16OutputStreamTypeE"
+    {"_ZN2nn5audio17StartOutputStreamE" O2N_OUT, FN(output_start)},
+    {"_ZN2nn5audio16StopOutputStreamE" O2N_OUT, FN(output_stop)},
+    {"_ZN2nn5audio17CloseOutputStreamE" O2N_OUT, FN(output_close)},
+    {"_ZN2nn5audio17PurgeOutputStreamE" O2N_OUT, FN(output_purge)},
+    {"_ZN2nn5audio20GetOutputStreamStateEPKNS0_16OutputStreamTypeE", FN(output_state)},
+    {"_ZN2nn5audio29GetOutputStreamFreeFrameCountEPKNS0_16OutputStreamTypeE", FN(output_free)},
+    {"_ZN2nn5audio17WriteOutputStreamE" O2N_OUT "PKvi", FN(output_write)},
+    {"_ZN2nn5audio19SetOutputStreamGainE" O2N_OUT "fNS_8TimeSpanE", FN(output_gain)},
+    {"_ZN2nn5audio25GetOutputStreamStatisticsE" O2N_OUT "b", FN(output_stats)},
+#undef O2N_OUT
 };
 
 const uint32_t g_o2n_gfx_hook_count = O2N_ARRAY_SIZE(g_o2n_gfx_hooks);
 
+_Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks)<=H_OUTPUT_ERROR,"audio slots");
 _Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks) <= O2N_HOOK_TABLE_MAX,
                "first-call bits and the installers' flag arrays hold O2N_HOOK_TABLE_MAX");

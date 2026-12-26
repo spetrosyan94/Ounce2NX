@@ -611,6 +611,8 @@ bool o2n_gfx_service_start(void)
         return false;
     }
     g_cur = &g_boot_fb;
+    extern void sf_start_audio_worker(void);
+    sf_start_audio_worker();
     __atomic_store_n(&g_o2n_gfx.ready, true, __ATOMIC_RELEASE);
     O2N_INFO("gfx: aruid 0x%lx; %ux%u framebuffer x%u on the boot layer (%u bytes each), "
              "service thread up (priority %d, cores 0x%x, ideal core %d)",

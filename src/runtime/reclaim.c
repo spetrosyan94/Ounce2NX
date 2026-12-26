@@ -505,6 +505,17 @@ static void own_scan(void)
         return;
     }
     uint32_t budget = RECLAIM_SCAN_CHUNKS;
+    /* Star Fox v131072 only. Increase the search range during pressure,
+       leaving the pass limits, exclusions and live-page recheck alone. */
+    uint64_t available = free_bytes();
+    if (available && available < (64ull << 20)) {
+        budget += budget / 2;
+        static unsigned extended;
+        unsigned n=__atomic_add_fetch(&extended,1,__ATOMIC_RELAXED);
+        if (n<=3 || !(n%16))
+            O2N_INFO("P316: wide scan %u chunks %u left %lu MiB",n,budget,
+                     (unsigned long)(available>>20));
+    }
     uint64_t start = g_own_cursor >= g_own_lo && g_own_cursor < g_own_hi ? g_own_cursor : g_own_lo;
     g_own_run_size = 0;
     uint64_t at = own_scan_part(start, g_own_hi, &budget);
@@ -1567,6 +1578,16 @@ static bool tick(void)
        times a second that finds nothing would stutter. While a restore hold
        runs, no chunk leaves probation: they do not count then. */
     g_pace = o2n_rpace(left, o2n_zram_may_give(false) ? o2n_zram_probing() : 0, g_last_got);
+    /* Star Fox: rescan sooner only under pressure. Keep all pause caps. */
+    if (!oom && left < O2N_RPACE_SHORT) {
+        g_pace.scan_ns = 500000000ull;
+        if (g_pace.every_ns > g_pace.scan_ns) g_pace.every_ns = g_pace.scan_ns;
+        static bool noted;
+        if (!noted) {
+            noted = true;
+            O2N_INFO("P316: background scan interval 500 ms at %lu MiB", left >> 20);
+        }
+    }
     uint64_t every = g_pace.every_ns;
     if (!oom && g_last_pass && armTicksToNs(now - g_last_pass) < every) {
         return false;

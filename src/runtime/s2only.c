@@ -35,7 +35,60 @@
         }                                                                                          \
     } while (0)
 
+/* The SDK aborts on failure to acquire auddmg:u during device discovery.
+   Use its empty AudioDeviceName convention and return the audio manager's
+   unavailable result at Open, before it publishes a stream or event. Legacy
+   AudioOut and AudioRenderer continue to use their real services. */
+void o2n_s2_audio_default_device(char *name)
+{
+    FIRST("no default virtual output device");
+    if (name) {
+        name[0] = 0;
+    }
+}
+
+int o2n_s2_audio_list_devices(char *names, int count)
+{
+    FIRST("no virtual output devices");
+    for (int i = 0; names && i < count && i < 8; i++) {
+        names[i * 256] = 0;
+    }
+    return 0;
+}
+
+uint32_t o2n_s2_audio_open_stream(void)
+{
+    FIRST("virtual output stream unavailable");
+    return 0xa99;
+}
+
 /* --- nn::streamplay (GameShare) ------------------------------------------------ */
+
+/* After attaching the chat:u event, nn::chat initializes its own graphics
+   client. The SDK locks GetUserSession() unconditionally, but Switch 1 has
+   no GSV session. Keep the offline display records in the empty state that
+   OpenVirtualDisplay writes before contacting GSV. Finalize is already a
+   no-op in both SDKs. */
+void o2n_s2_chat_gsv_initialize(void)
+{
+    FIRST("nn::chat::gsv::Initialize: offline virtual displays");
+}
+
+uint32_t o2n_s2_chat_display_open(void *display, const char *name)
+{
+    (void)name;
+    if (!display) {
+        return O2N_IPC_RC_UNKNOWN_COMMAND;
+    }
+    o2n_memset(display, 0, 0x20);
+    return 0;
+}
+
+uint32_t o2n_s2_chat_display_close(void *display)
+{
+    (void)display;
+    return 0;
+}
 
 uint64_t o2n_s2_stpl_memory_size(int type, int mode, int n)
 {

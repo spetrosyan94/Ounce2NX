@@ -2,6 +2,7 @@
 
 /* Decompression and hashing used by the NSO loader. */
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -15,6 +16,13 @@ long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t 
 #define O2N_LZ4_MAX_IN 0x10000u /* 16-bit offsets and hash table positions */
 #define O2N_LZ4_HASH_LOG 12
 size_t o2n_lz4_compress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, uint16_t *tab);
+/* Read exactly size bytes at offset, or return false. */
+typedef bool (*O2nReadAt)(void *ctx, uint64_t offset, void *dst, size_t size);
+
+/* Decode one raw LZ4 block using caller-provided input scratch. Returns the
+ * bytes written, -1 for malformed data, or -2 when a read fails. */
+long o2n_lz4_stream(O2nReadAt read, void *ctx, uint64_t offset, size_t size,
+                   uint8_t *scratch, size_t scratch_size, uint8_t *dst, size_t dstcap);
 
 /* A SHA-256 state. On the console the streaming functions below run on the
    CPU's SHA-256 instructions through libnx's context, kept in `room`

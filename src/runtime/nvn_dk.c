@@ -18,6 +18,7 @@
  * on (the runtime's newlib heap is 64 MiB).
  */
 
+#include "o2n/starfox.h"
 #include <switch.h>
 
 #include <deko3d.h>
@@ -1153,7 +1154,10 @@ static void pack_open(void)
         }
         g_npacks++;
     }
-    if (g_pack_gfx_scratch) {
+    /* A pack that explicitly reports zero scratch still gets the minimum.
+       Older packs contributed QUEUE_SCRATCH_DEFAULT in pack_open_part.
+       Without any pack, keep the conservative default. */
+    if (g_npacks || g_pack_gfx_scratch) {
         uint32_t a = DK_PER_WARP_SCRATCH_MEM_ALIGNMENT;
         uint32_t want = (g_pack_gfx_scratch + a - 1) & ~(a - 1);
         g_queue_scratch = want < SMALL_SCRATCH_PER_WARP ? SMALL_SCRATCH_PER_WARP
@@ -1795,6 +1799,8 @@ static void note_loaded(uint64_t key, const PackPart *part)
        against a read-ahead. */
     uint32_t n = (uint32_t)(part - g_packs);
     const unsigned long up = (unsigned long)(armTicksToNs(armGetSystemTick()) / 1000000ull);
+    extern uint32_t sf_shader_writers;
+    __atomic_add_fetch(&sf_shader_writers,1,__ATOMIC_RELAXED);
     if (g_fix_open && n == 0) {
         fprintf(g_loaded_file, "%016lx fix %lu %ld\n", (unsigned long)key, up, (long)gap);
     } else {
@@ -1804,6 +1810,8 @@ static void note_loaded(uint64_t key, const PackPart *part)
     if ((g_loaded_n & 63) == 1) {
         fflush(g_loaded_file);
     }
+    __atomic_sub_fetch(&sf_shader_writers,1,__ATOMIC_RELAXED);
+
 }
 
 /* The format each image binding of a shader gets, to logs/shader-images.txt:
@@ -2269,6 +2277,12 @@ static NvnShader *load_shader(uint64_t key)
     }
     const O2nPackEntry *pe = (const O2nPackEntry *)buf;
     uint32_t hdr = o2n_pack_entry_header(pe);
+    if (key==0xddc729bcdb4c8df9ULL && src==key && pe->dk_stage==DkStage_Compute &&
+        e->size>=hdr+835072 && pe->ntex==1 && pe->nimg==1 && pe->ncbuf==1) {
+        static const uint8_t filtered[]={68,75,83,72,24,0,0,0,0,1,0,0,0,2,0,0,24,0,0,0,1,0,0,0,5,0,0,0,0,0,0,0,13,0,0,0,0,0,0,0,0,0,0,0,0,8,0,0,128,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,225,7,32,252,0,60,28,0,8,0,7,1,140,7,152,76,9,0,23,1,140,7,152,76,0,0,87,2,0,0,200,240,230,15,34,252,0,60,28,0,1,0,7,6,128,127,0,54,10,0,7,6,144,0,32,54,0,0,103,2,0,0,200,240,230,15,34,252,0,4,28,0,1,0,7,3,128,127,0,54,11,0,7,3,144,0,32,54,12,0,23,2,0,0,200,240,237,7,160,253,63,180,255,7,0,0,128,22,0,0,160,226,7,12,7,32,129,3,109,54,15,0,0,0,0,0,64,227,230,255,193,224,0,132,63,0,0,240,183,170,170,170,10,1,0,12,7,0,0,6,97,90,0,0,103,0,0,0,41,56,230,7,192,252,0,152,31,8,1,12,247,15,128,3,83,91,1,0,23,0,0,0,17,92,0,1,7,6,128,127,0,54,230,7,192,252,0,132,31,0,0,1,7,6,16,0,32,54,0,12,7,0,0,0,17,92,2,10,7,0,0,0,16,92,229,7,32,252,0,180,31,0,3,11,23,0,0,0,16,92,7,2,103,0,140,3,103,75,0,0,0,12,0,0,144,226,237,7,160,253,0,4,252,7,7,3,119,0,12,0,103,75,15,0,8,0,0,0,248,240,0,42,39,0,0,0,184,92,46,7,32,252,1,148,95,0,1,42,55,0,0,0,184,92,0,0,7,0,63,0,88,57,1,1,7,0,63,0,88,57,225,7,160,252,0,132,31,0,0,0,199,0,12,0,108,76,1,1,215,0,12,0,108,76,0,0,231,0,12,4,128,73,230,7,32,224,0,132,31,0,1,1,247,0,140,4,128,73,0,0,23,96,128,2,64,216,2,2,71,0,12,0,16,76,237,7,32,252,1,132,31,0,3,3,87,0,12,0,16,76,4,0,7,0,128,7,152,92,5,0,23,0,128,7,152,92,230,7,32,28,0,180,31,0,7,240,7,0,0,248,3,1,4,2,247,0,134,4,40,235,15,0,7,0,0,0,248,240,225,255,161,253,0,188,255,7,12,12,7,8,0,0,16,56,15,0,135,233,255,15,64,226,15,0,7,0,0,0,0,227,255,7,0,252,0,128,31,0,15,0,7,255,255,15,64,226,0,15,7,0,0,0,176,80,0,15,7,0,0,0,176,80};
+        memcpy(buf+hdr,filtered,sizeof(filtered));
+        O2N_INFO("P316: ddc729bcdb4c8df9 filtered copy 96x48");
+    }
     const O2nDkshHeader *dh = (const O2nDkshHeader *)(buf + hdr);
     if (e->size < hdr + sizeof(O2nDkshHeader) || pe->ncbuf > 16 || pe->ntex > NVN_SH_MAX_BIND ||
         pe->nc2tex > NVN_SH_MAX_BIND || pe->nimg > 8 || pe->nsbuf > 16 ||
@@ -5510,6 +5524,7 @@ static void standin_early(void)
    which assumes shader code starts 256-byte aligned: the first start that
    is not turns this off for good. */
 #define SEEN_UNIT_SHIFT 8
+static uint32_t sf_count[NVN_MAX_POOLS],sf_units[NVN_MAX_POOLS];
 static bool g_seen_off;
 static void shader_seen(uint64_t addr, uint64_t size)
 {
@@ -5546,9 +5561,11 @@ static void shader_seen(uint64_t addr, uint64_t size)
         }
     }
     uint64_t lo = (uint64_t)(uintptr_t)h->cpu, off = addr - lo;
+    ++sf_count[h-g_nvn.pools];
     uint64_t u0 = off >> SEEN_UNIT_SHIFT;
     uint64_t u1 = (off + size + (1u << SEEN_UNIT_SHIFT) - 1) >> SEEN_UNIT_SHIFT;
     for (uint64_t u = u0; u < u1 && u < units; u++) {
+        if (!(h->seen[u/64] & (1ull << (u%64)))) ++sf_units[h-g_nvn.pools];
         h->seen[u / 64] |= 1ull << (u % 64);
     }
     uint64_t chunk = lazy ? 1ull << c->shift : O2N_GB_CHUNK;
@@ -5575,6 +5592,13 @@ static void shader_seen(uint64_t addr, uint64_t size)
                                   : o2n_gb_drop(&g_o2n_gb, ca, chunk, &k_gb_ops) == chunk);
         if (gone) {
             h->dropped += chunk;
+            uint32_t prev_kib = h->sf_shader_kib;
+            h->sf_shader_kib += (uint32_t)(chunk >> 10);
+            if (!prev_kib || (prev_kib >> 12) != (h->sf_shader_kib >> 12)) {
+                O2N_INFO("P316: codeDrop %u %u %u ranges %u",
+                         (unsigned)(h - g_nvn.pools + 1), h->sf_shader_kib,
+                         (unsigned)__atomic_load_n(&h->mixed, __ATOMIC_ACQUIRE), h->nranges);
+            }
             if (!lazy) {
                 __atomic_add_fetch(&g_code_drop, chunk, __ATOMIC_RELAXED);
             }
@@ -6124,7 +6148,11 @@ static void tex_cut_done(const NvnTexHost *h, NvnPoolHost *ph, uint64_t off, uin
     }
     __atomic_add_fetch(&g_cut_tex, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_cut_bytes, lead, __ATOMIC_RELAXED);
+    uint64_t before=ph->dropped;
     cut_drop(h->pool, ph, off, lead);
+    if (h->cut<13 && h->width==(8192u>>h->cut) && h->height==(4096u>>h->cut))
+        O2N_INFO("P316: giant drop fmt %x pool %u lead %lu returned %lu",
+                 h->format,h->pool,(unsigned long)lead,(unsigned long)(ph->dropped-before));
 }
 
 static uint32_t tex_init(NvnCall *c)
@@ -8866,6 +8894,332 @@ static NvnShader *prog_stage_shader(uint32_t slot, uint32_t st)
     return NULL;
 }
 
+/* Three one-shot R8 samples. Keep separate destinations until process teardown. */
+typedef struct {DkMemBlock mem; DkFence fence; unsigned state, copied; uint64_t tick;} SfAtlasSample;
+static unsigned sf_font_slot[2][2];
+static DkMemBlock sf_white;
+static unsigned sf_wh_once;
+
+static SfAtlasSample sf_samples[3];
+static void sf_capture(DkCmdBuf cb,const RecTarget *rt,unsigned phase,const NvnReplayState *rs,unsigned kind,unsigned count,unsigned instances,DkGpuAddr indirect){
+    if(!cb || !rt->tex || (phase<2 ? g_presents_seen!=0 : (g_presents_seen<900 || g_presents_seen>1350)) || phase>=3)return;
+    SfAtlasSample *a=&sf_samples[phase];
+    if(__atomic_load_n(&a->state,__ATOMIC_ACQUIRE))return;
+    const NvnTexHost *t=nvn_tex_host(rt->tex);
+    DkImageView v;
+    if(!t || !t->ok || t->buffer || t->width!=4096 || t->height!=11264 || t->format!=1 ||
+       !target_view(rt,&v) || v.mipLevelOffset || v.layerOffset)return;
+    unsigned idle=0;
+    if(!__atomic_compare_exchange_n(&a->state,&idle,1,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return;
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm,g_nvn.dev,69632);
+    void *buf=memalign(DK_MEMBLOCK_ALIGNMENT,69632);
+    mm.storage=buf;
+    a->mem=buf?memblock_create(&mm):NULL;
+    if(!a->mem){free(buf);O2N_INFO("P316: sample %u unavailable",phase);return;}
+    a->tick=g_presents_seen;
+    DkGpuAddr base=dkMemBlockGetGpuAddr(a->mem);
+    static const unsigned lines[16]={0,8,24,48,79,120,192,320,512,768,1280,2048,4096,6144,8192,11008};
+    dkCmdBufBarrier(cb,DkBarrier_Full,0);
+    for(unsigned i=0;i<16;i++){
+        DkImageRect rect={0,lines[i],0,4096,1,1};
+        DkCopyBuf dst={base+4096ull*i,0,0};
+        dkCmdBufCopyImageToBuffer(cb,&v,&rect,&dst,0);
+    }
+    if(phase<2)for(unsigned j=0;j<2;j++){
+        unsigned sl=__atomic_load_n(&sf_font_slot[phase][j],__ATOMIC_ACQUIRE);
+        const NvnTexHost *src=sl?nvn_tex_host(sl):NULL;
+        unsigned d=j?1:4;
+        if(!src || !src->used || !src->ok || src->fini || src->buffer ||
+           src->width!=d || src->height!=d || src->format!=(j?0x25:0x49))continue;
+        DkImageView view;
+        dkImageViewDefaults(&view,&src->img);
+        DkImageRect box={0,0,0,d,d,1};
+        DkCopyBuf dst={base+68864+j*256,0,0};
+        dkCmdBufCopyImageToBuffer(cb,&view,&box,&dst,0);
+        a->copied|=1u<<(13+j);
+    }
+    /* Snapshot the game UBOs after the draw, using the same completion fence. */
+    if(rs && phase<2)for(unsigned ns=0;ns<NVN_STAGES;ns++){
+        unsigned st=k_dk_stage[ns];
+        if(st!=DkStage_Vertex && st!=DkStage_Fragment)continue;
+        for(unsigned i=0;i<3;i++){
+            if((i==0)!=(st==DkStage_Vertex))continue;
+            unsigned slot=(i==2?6:3)-O2N_PACK_CBUF_GAME;
+            unsigned bytes=i==2?16:304;
+            if(slot>=16 || !rs->ubo[ns][slot][0] || rs->ubo[ns][slot][1]<bytes)continue;
+            dkCmdBufCopyBuffer(cb,rs->ubo[ns][slot][0],base+65536+512*i,bytes);
+            a->copied|=1u<<i;
+        }
+    }
+    if(rs && phase<2) {
+        O2N_INFO("P316: glyph draw %u kind %u count %u instances %u",phase,kind,count,instances);
+        for(unsigned attr=0;attr<3 && attr<rs->nvattr;attr++){
+            unsigned w=rs->vattr[attr],v=w&31u;
+            if((w&0x40u) || v>=8 || (a->copied&(1u<<(v+3))) ||
+               !rs->vbuf_addr[v] || rs->sf_vbytes[v]<128)continue;
+            dkCmdBufCopyBuffer(cb,rs->vbuf_addr[v],base+67584+v*128,128);
+            a->copied|=1u<<(v+3);
+        }
+        if(indirect){
+            dkCmdBufCopyBuffer(cb,indirect,base+68608,kind==2?28:16);
+            if(kind==2)a->copied|=1u<<12;
+            a->copied|=1u<<11;
+        }
+    }
+    dkCmdBufSignalFence(cb,&a->fence,true);
+    __atomic_store_n(&a->state,2,__ATOMIC_RELEASE);
+}
+
+static SfAtlasSample sf_before[3];
+static unsigned sf_src[3][3],sf_mask[3];
+static void sf_before_cs(DkCmdBuf cb,NvnReplayState *rs,unsigned phase){
+    SfAtlasSample *a=&sf_before[phase];
+    unsigned idle=0;
+    if(!__atomic_compare_exchange_n(&a->state,&idle,1,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return;
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm,g_nvn.dev,16384);
+    void *buf=memalign(DK_MEMBLOCK_ALIGNMENT,16384);
+    mm.storage=buf;
+    a->mem=buf?memblock_create(&mm):NULL;
+    if(!a->mem){free(buf);return;}
+    a->tick=g_presents_seen;
+    DkGpuAddr base=dkMemBlockGetGpuAddr(a->mem);
+    dkCmdBufBarrier(cb,DkBarrier_Full,0);
+    for(unsigned sl=1;sl<=4096 && a->copied<3;sl++){
+        const NvnTexHost *t=nvn_tex_host(sl);
+        if(!t || !t->used || !t->ok || t->fini || t->target!=NVN_TARGET_3D || t->format!=0xb ||
+           t->layers!=50 || t->width!=58 || t->height!=33)continue;
+        DkImageView v;
+        dkImageViewDefaults(&v,&t->img);
+        unsigned i=a->copied++;
+        sf_src[phase][i]=sl;
+        for(unsigned j=0;j<4;j++){
+            DkImageRect rect={25,12,j*49/3,8,8,1};
+            DkCopyBuf dst={base+i*2048+j*512,0,0};
+            dkCmdBufCopyImageToBuffer(cb,&v,&rect,&dst,0);
+        }
+    }
+    for(unsigned i=0;i<2;i++){
+        unsigned slot=(i?6:3)-O2N_PACK_CBUF_GAME;
+        unsigned n=i?960:144;
+        if(!rs->ubo[NVN_STAGE_COMPUTE][slot][0] || rs->ubo[NVN_STAGE_COMPUTE][slot][1]<n)continue;
+        dkCmdBufCopyBuffer(cb,rs->ubo[NVN_STAGE_COMPUTE][slot][0],base+8192+i*1024,n);
+        sf_mask[phase]|=1u<<i;
+    }
+    dkCmdBufSignalFence(cb,&a->fence,true);
+    __atomic_store_n(&a->state,2,__ATOMIC_RELEASE);
+}
+static SfAtlasSample sf_vols[3];
+static uint32_t sf_slots[3][6],sf_z[3][6][4];
+static void sf_vol_capture(DkCmdBuf cb,unsigned phase){
+    SfAtlasSample *a=&sf_vols[phase];
+    unsigned idle=0;
+    if(!__atomic_compare_exchange_n(&a->state,&idle,1,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return;
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm,g_nvn.dev,16384);
+    void *buf=memalign(DK_MEMBLOCK_ALIGNMENT,16384);
+    mm.storage=buf;
+    a->mem=buf?memblock_create(&mm):NULL;
+    if(!a->mem){free(buf);return;}
+    a->tick=g_presents_seen;
+    DkGpuAddr base=dkMemBlockGetGpuAddr(a->mem);
+    dkCmdBufBarrier(cb,DkBarrier_Full,0);
+    for(unsigned sl=1;sl<=4096 && a->copied<6;sl++){
+        const NvnTexHost *t=nvn_tex_host(sl);
+        if(!t || !t->used || !t->ok || t->fini || t->target!=NVN_TARGET_3D || t->format!=0x29 ||
+           (t->layers<4 || t->layers>256) || t->width<48 || t->width>64 || t->height<32 || t->height>34)continue;
+        DkImageView v;
+        dkImageViewDefaults(&v,&t->img);
+        unsigned i=a->copied++;
+        sf_slots[phase][i]=sl;
+        for(unsigned j=0;j<4;j++){
+            uint32_t z=sf_z[phase][i][j]=j*(t->layers-1)/3;
+            DkImageRect rect={t->width/2-4,t->height/2-4,z,8,8,1};
+            DkCopyBuf dst={base+i*2048+j*512,0,0};
+            dkCmdBufCopyImageToBuffer(cb,&v,&rect,&dst,0);
+        }
+    }
+    O2N_INFO("P316: fog probe %u count %u tick %lu",phase,a->copied,(unsigned long)a->tick);
+    dkCmdBufSignalFence(cb,&a->fence,true);
+    __atomic_store_n(&a->state,2,__ATOMIC_RELEASE);
+}
+static SfAtlasSample sf_hdr[3];
+static void sf_hdr_probe(DkCmdBuf cb,NvnReplayState *rs,unsigned phase){
+    SfAtlasSample *a=&sf_hdr[phase];
+    if(!rs->have_rt || !rs->last_rt.ncolor)return;
+    const NvnTexHost *out=nvn_tex_host(rs->last_rt.color[0].tex);
+    if(!out || !out->ok || out->width!=sf_graphics.width || out->height!=sf_graphics.height || out->format!=0x2a)return;
+    const NvnShader *s=rs->gsh[DkStage_Fragment];
+    if(!s || s->key!=0xacf25e164c450edfull || s->ntex<4)return;
+    const NvnTexHost *src[2];
+    for(unsigned i=0;i<2;i++){
+        uint32_t sl=s->tex[1+i*2].slot;
+        if(sl&O2N_PACK_TEX_FROM_IMAGE)return;
+        uint64_t hd=rs->tex[NVN_STAGE_FRAGMENT][sl&31];
+        const NvnRegEntry *e=hd?nvn_reg_find(false,(uint32_t)(hd&0xfffffu)):NULL;
+        src[i]=e?nvn_tex_host(e->slot):NULL;
+        if(!src[i] || !src[i]->ok || src[i]->fini || src[i]->buffer || src[i]->samples>1)return;
+    }
+    if(src[0]->format!=0x3f || src[0]->width!=sf_graphics.width || src[0]->height!=sf_graphics.height || src[0]->layers!=1 ||
+       src[1]->format!=0x29 || src[1]->width!=64 || src[1]->height!=64 || src[1]->layers!=64 ||
+       src[1]->target!=NVN_TARGET_3D)return;
+    unsigned idle=0;
+    if(!__atomic_compare_exchange_n(&a->state,&idle,1,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return;
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm,g_nvn.dev,4096);
+    void *buf=memalign(DK_MEMBLOCK_ALIGNMENT,4096);
+    mm.storage=buf;
+    a->mem=buf?memblock_create(&mm):NULL;
+    if(!a->mem){free(buf);return;}
+    a->tick=g_presents_seen;
+    DkGpuAddr base=dkMemBlockGetGpuAddr(a->mem);
+    dkCmdBufBarrier(cb,DkBarrier_Full,0);
+    for(unsigned i=0;i<2;i++){
+        DkImageView v;
+        dkImageViewDefaults(&v,&src[i]->img);
+        for(unsigned j=0;j<8;j++){
+            unsigned l=j*9;
+            DkImageRect rect={544+j*16,128,0,8,8,1};
+            if(i)rect=(DkImageRect){l,l,l,1,1,1};
+            DkCopyBuf dst={base+i*2048+j*256,0,0};
+            dkCmdBufCopyImageToBuffer(cb,&v,&rect,&dst,0);
+        }
+    }
+    dkCmdBufSignalFence(cb,&a->fence,true);
+    __atomic_store_n(&a->state,2,__ATOMIC_RELEASE);
+}
+static void sf_sample_read(uint64_t now){
+    for(unsigned phase=0;phase<3;phase++){
+        SfAtlasSample *a=&sf_hdr[phase];
+        if(__atomic_load_n(&a->state,__ATOMIC_ACQUIRE)!=2 || now<=a->tick ||
+            dkFenceWait(&a->fence,0)!=DkResult_Success)continue;
+        unsigned ready=2;
+        if(!__atomic_compare_exchange_n(&a->state,&ready,3,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))continue;
+        const volatile uint32_t *b=dkMemBlockGetCpuAddr(a->mem);
+        for(unsigned j=0;j<8;j++){
+            unsigned zero=0;
+            for(unsigned k=0;k<64;k++)zero+=b[j*64+k]==0;
+            O2N_INFO("P316: hdr %u tick %lu j %u rgb %08x zeros %u lut %08x %08x",
+              phase,(unsigned long)a->tick,j,b[j*64+36],zero,b[512+j*64],b[513+j*64]);
+        }
+    }
+
+    for(unsigned phase=0;phase<3;phase++){
+
+        SfAtlasSample *u=&sf_before[phase];
+        unsigned pending=2;
+        if(__atomic_load_n(&u->state,__ATOMIC_ACQUIRE)==2 && now>u->tick &&
+           dkFenceWait(&u->fence,0)==DkResult_Success &&
+           __atomic_compare_exchange_n(&u->state,&pending,3,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)){
+            const volatile uint32_t *w=dkMemBlockGetCpuAddr(u->mem);
+            for(unsigned i=0;i<u->copied;i++)for(unsigned j=0;j<4;j++){
+                unsigned k=i*512+j*128;
+                unsigned nz=0;
+                for(unsigned l=0;l<64;l++)nz+=w[k+l]!=0;
+                O2N_INFO("P316: pre %u tick %lu slot %u z %u raw %08x nz %u",phase,(unsigned long)u->tick,sf_src[phase][i],j*49/3,w[k+36],nz);
+            }
+            const unsigned rows[]={0,1,4,6,8,58,59};
+            for(unsigned j=0;j<7;j++){
+                unsigned i=j>=5,k=2048+256*i+4*rows[j];
+                if(sf_mask[phase]&(1u<<i))O2N_INFO("P316: pre %u cb %u row %u %08x %08x %08x %08x",phase,i?6:3,rows[j],w[k],w[k+1],w[k+2],w[k+3]);
+            }
+        }
+        SfAtlasSample *a=&sf_vols[phase];
+        if(__atomic_load_n(&a->state,__ATOMIC_ACQUIRE)!=2 || now<=a->tick ||
+            dkFenceWait(&a->fence,0)!=DkResult_Success)continue;
+        unsigned ready=2;
+        if(!__atomic_compare_exchange_n(&a->state,&ready,3,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))continue;
+        const volatile uint16_t *b=dkMemBlockGetCpuAddr(a->mem);
+        for(unsigned i=0;i<a->copied;i++)for(unsigned j=0;j<4;j++){
+            unsigned sum[4]={0},bad=0,zero=0;
+            for(unsigned k=0;k<256;k++){
+                unsigned u=b[i*1024+j*256+k];
+                bad+=(u&0x7c00)==0x7c00;
+                if(k/4==36)sum[k%4]=u;
+                zero+=(k%4==3 && !(u&0x7fff));
+            }
+            O2N_INFO("P316: fog probe %u slot %u z %u centerBits %04x %04x %04x %04x bad %u zeroAlpha %u",
+            phase,sf_slots[phase][i],sf_z[phase][i][j],sum[0],sum[1],sum[2],sum[3],bad,zero);
+        }
+    }
+
+    for(unsigned i=0;i<3;i++){
+        SfAtlasSample *a=&sf_samples[i];
+        if(__atomic_load_n(&a->state,__ATOMIC_ACQUIRE)!=2 || now<=a->tick ||
+            dkFenceWait(&a->fence,0)!=DkResult_Success)continue;
+        unsigned ready=2;
+        if(!__atomic_compare_exchange_n(&a->state,&ready,3,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))continue;
+        if(!i && sf_white){
+            const volatile uint32_t *orig=dkMemBlockGetCpuAddr(sf_white);
+            O2N_INFO("P316: font original %08x",*orig);
+        }
+        const volatile uint8_t *b=dkMemBlockGetCpuAddr(a->mem);
+        for(unsigned j=0;j<3;j++)if(a->copied&(1u<<j)){
+            unsigned h=2166136261u,n=0;
+            for(unsigned k=0;k<(j==2?16:304);k++){
+                unsigned v=b[65536+512*j+k];
+                h=(h^v)*16777619u;n+=v!=0;
+            }
+            O2N_INFO("P316: params draw %u input %u nz %u hash %08x",i,j,n,h);
+        }
+        for(unsigned j=0;j<2;j++)if(a->copied&(1u<<(13+j))){
+            unsigned h=2166136261u,n=0;
+            for(unsigned k=0;k<(j?4:8);k++){
+                unsigned val=b[68864+j*256+k];
+                h=(h^val)*16777619u;n+=val!=0;
+            }
+            O2N_INFO("P316: font src %u %u nz %u hash %08x",i,j,n,h);
+        }
+        for(unsigned v=0;v<=8;v++)if(a->copied&(1u<<(v+3))){
+            unsigned h=2166136261u,n=0;
+            for(unsigned k=0;k<(v==8?((a->copied&(1u<<12))?28u:16u):128u);k++){
+                unsigned val=b[67584+v*128+k];
+                h=(h^val)*16777619u;n+=val!=0;
+            }
+            O2N_INFO("P316: glyph %u buffer %u nz %u hash %08x",i,v,n,h);
+        }
+        unsigned nz=0,solid=0,mask=0,hash=2166136261u;
+        for(unsigned k=0;k<65536;k++){
+            unsigned x=b[k];nz+=x!=0;solid+=x==255;
+            if(x)mask|=1u<<(k>>12);
+            hash=(hash^x)*16777619u;
+        }
+        O2N_INFO("P316: sample %u tick %lu read %lu nz %u solid %u rows %x hash %08x",i,a->tick,now,nz,solid,mask,hash);
+    }
+}
+/* Diagnostic only. A registered descriptor is a hint, not proof of a fetch. */
+static void sf159_trace(uint32_t slot, unsigned event, uint64_t key, uint32_t binding)
+{
+    const NvnTexHost *t = nvn_tex_host(slot);
+    if (!t || t->width != 4096 || t->height != 11264 || t->format != 1) return;
+    static unsigned counts[5];
+    unsigned n = __atomic_add_fetch(&counts[event], 1, __ATOMIC_RELAXED);
+    if (n <= 4 || !(n & (n - 1)))
+        O2N_INFO("P316: atlas event %u count %u slot %u shader %016lx binding %u present %lu",
+                 event, n, slot, (unsigned long)key, binding, (unsigned long)g_presents_seen);
+}
+static uint64_t sf_start;
+static void sf159_binding(uint32_t handle, unsigned event, uint64_t key, uint32_t binding)
+{
+    uint64_t frame=g_presents_seen;
+    if(frame>2400){
+        if(!sf_start)return;
+        uint64_t dt=frame-sf_start;
+        if(dt!=300 && dt!=1350 && dt!=1440)return;
+        if(key!=0x1002069a331cededULL && key!=0xe00483a4b5a488feULL)return;
+    }
+    const NvnRegEntry *e = event == 2 ? nvn_reg_find_image(handle & 0xfffffu)
+                                     : nvn_reg_find(false, handle & 0xfffffu);
+    if(!e)return;
+    if(frame<=2400){sf159_trace(e->slot,event,key,binding);return;}
+    const NvnTexHost *h=nvn_tex_host(e->slot);
+    if(!h || !h->ok || h->target!=NVN_TARGET_3D || h->layers<4)return;
+    static unsigned hits;
+    unsigned n=__atomic_add_fetch(&hits,1,__ATOMIC_RELAXED);
+    if(n<=128)O2N_INFO("P316: volbind f %lu event %u shader %016lx binding %u slot %u dim %ux%ux%u fmt %x",
+          (unsigned long)frame,event,(unsigned long)key,binding,e->slot,h->width,h->height,h->layers,h->format);
+}
 static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_t qi)
 {
     /* Each stage's shader from the program bound at that stage. */
@@ -8919,6 +9273,15 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
            binding costs the CPU a call's set-up each, and each texture call
            also a macro on the GPU. With the bind cache only the changed
            ones are sent. Compute sends each binding at once. */
+        bool trace_ui=false;
+        if(!g_presents_seen && !compute && rs->have_rt && rs->last_rt.ncolor &&
+           (s->key==0x9a8fcf70c76b3042ull || s->key==0x49587203c03f9082ull ||
+            s->key==0x21c5500ba6d9957full)){
+            const NvnTexHost *target=nvn_tex_host(rs->last_rt.color[0].tex);
+            static unsigned observed;
+            trace_ui=target && target->width==4096 && target->height==11264 && target->format==1 &&
+                     __atomic_fetch_add(&observed,1,__ATOMIC_RELAXED)<8;
+        }
         StageBinds want_s, *want = NULL;
         if (!compute && qi < NVN_MAX_QUEUES && st < DkStage_MaxGraphics) {
             /* Only the masks (not all 688 bytes, for each stage of each
@@ -8960,6 +9323,8 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                 if (look && bank >= O2N_PACK_CBUF_GAME && bank < O2N_PACK_CBUF_GAME + 16) {
                     note_uncached_buf(e.addr, 3, "uniform");
                 }
+                if(trace_ui) O2N_INFO("P316: font %016lx ubo %u bank %u bytes %u",
+                    (unsigned long)s->key,s->cbuf[k].binding,bank,(unsigned)e.size);
                 bind_ubo(cb, want, st, s->cbuf[k].binding, e);
                 if (!s->cbuf[k].binding) {
                     rs->support_sent &= (uint8_t)~(1u << st); /* not the pack's layout */
@@ -9059,6 +9424,47 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                 note_pitch(rs, s, s->tex[k].binding, (uint32_t)h);
             }
             mk_tex(qi, compute, (uint32_t)h, false);
+            sf159_binding((uint32_t)h, 0, s->key, s->tex[k].binding);
+            if(trace_ui){
+                const NvnRegEntry *entry=nvn_reg_find(false,((uint32_t)h)&0xfffffu);
+                const NvnTexHost *src=entry?nvn_tex_host(entry->slot):NULL;
+                /* v131072, first R8 glyph producer only. Preserve original
+                   texel for readback with the first post-draw sample. */
+                if(s->key==0x9a8fcf70c76b3042ull && s->tex[k].binding==3 &&
+                   entry && entry->slot==12 && src && src->used && src->ok &&
+                   !src->buffer && !src->fini && src->width==1 && src->height==1 &&
+                   src->format==0x25 && !__atomic_exchange_n(&sf_wh_once,1,__ATOMIC_ACQ_REL)){
+                    DkMemBlockMaker mm;
+                    dkMemBlockMakerDefaults(&mm,g_nvn.dev,4096);
+                    void *buf=memalign(DK_MEMBLOCK_ALIGNMENT,4096);
+                    mm.storage=buf;
+                    sf_white=buf?memblock_create(&mm):NULL;
+                    if(!sf_white){free(buf);}else{
+                        DkGpuAddr addr=dkMemBlockGetGpuAddr(sf_white);
+                        DkCopyBuf orig={addr,0,0},white={addr+256,0,0};
+                        DkImageView view;
+                        dkImageViewDefaults(&view,&src->img);
+                        DkImageRect box={0,0,0,1,1,1};
+                        uint32_t pixel=0xffffffffu;
+                        dkCmdBufBarrier(cb,DkBarrier_Full,DkInvalidateFlags_Image);
+                        dkCmdBufCopyImageToBuffer(cb,&view,&box,&orig,0);
+                        dkCmdBufPushData(cb,addr+256,&pixel,4);
+                        dkCmdBufBarrier(cb,DkBarrier_Full,0);
+                        dkCmdBufCopyBufferToImage(cb,&white,&view,&box,0);
+                        dkCmdBufBarrier(cb,DkBarrier_Full,DkInvalidateFlags_Image);
+                        O2N_INFO("P316: font white issued");
+                    }
+                }
+                if(entry && (s->tex[k].binding==0 || s->tex[k].binding==3))
+                    __atomic_store_n(&sf_font_slot[s->key==0x49587203c03f9082ull][s->tex[k].binding==3],entry->slot,__ATOMIC_RELEASE);
+                O2N_INFO("P316: font %016lx tex %u slot %u valid %u dim %ux%u fmt %x",
+                    (unsigned long)s->key,s->tex[k].binding,entry?entry->slot:0,
+                    src && src->ok,src?src->width:0,src?src->height:0,src?src->format:0);
+            }
+            if(s->key==0xaddc0a1ae6a278aeull && g_presents_seen>=900 && g_presents_seen<=1350){
+                const NvnRegEntry *e=nvn_reg_find(false,((uint32_t)h)&0xfffffu);
+                if(e){RecTarget probe={e->slot,0,e->view};sf_capture(cb,&probe,2,NULL,0,0,0,0);}
+            }
             bind_tex(cb, want, st, s->tex[k].binding, h, false);
         }
         for (uint32_t k = 0; k < s->nc2tex; k++) {
@@ -9079,6 +9485,7 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                 note_pitch(rs, s, t->binding, h);
             }
             mk_tex(qi, compute, h, false);
+            sf159_binding((uint32_t)h, 1, s->key, t->binding);
             bind_tex(cb, want, st, t->binding, (DkResHandle)h, false);
         }
         for (uint32_t k = 0; k < s->nimg; k++) {
@@ -9090,6 +9497,7 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                 tex0_check(rs, s, s->img[k].binding, s->img[k].slot, (uint32_t)h, true);
             }
             mk_tex(qi, compute, (uint32_t)h, true);
+            sf159_binding((uint32_t)h, 2, s->key, s->img[k].binding);
             bind_tex(cb, want, st, s->img[k].binding, h, true);
         }
         if (want) {
@@ -10435,7 +10843,27 @@ static bool draw_ready(NvnQueueHost *q, uint32_t prim)
     if (g_gsf_n && !fold_plan(q, prim)) {
         return false;
     }
+    if (q->cs_open && q->cs_nkeys==1 &&
+        q->cs_keys[0]==0x589170d45ba32c2bull &&
+        fp_stage_key(q,DkStage_Vertex)==0x21c5500ba6d9957full) {
+        static unsigned hits;
+        dkCmdBufBarrier(q->cb,DkBarrier_Full,DkInvalidateFlags_Image);
+        if (++hits<=3 || !(hits%600)) O2N_INFO("P316: UI producer wait %u full present %lu",hits,(unsigned long)g_presents_seen);
+    }
     compute_order(q);
+    if (q->rs.have_rt && q->rs.last_rt.ncolor && g_presents_seen <= 2400) {
+        uint32_t slot = q->rs.last_rt.color[0].tex;
+        const NvnTexHost *t = nvn_tex_host(slot);
+        if (t && t->width == 4096 && t->height == 11264)
+        {
+            uint64_t frag=fp_stage_key(q,DkStage_Fragment);
+            if(!g_presents_seen && t->format==1 && frag==0x9a8fcf70c76b3042ull){
+                dkCmdBufBarrier(q->cb,DkBarrier_Full,DkInvalidateFlags_Image|DkInvalidateFlags_L2Cache|DkInvalidateFlags_Shader);
+                O2N_INFO("P316: atlas startup Shader L2 before first draw");
+            }
+            sf159_trace(slot,3,frag,0);
+        }
+    }
     q->draws++;
     fp_draw(q);
     mk_mark(q, false);
@@ -13039,6 +13467,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
 static void pass_present(uint64_t n)
 {
     g_presents_seen = n;
+    sf_sample_read(n);
     if (!g_pass_first && n >= PASS_FIRST_LATEST) {
         g_pass_first = n;
         if (g_o2n_gfx.diagnostics) {
@@ -15102,8 +15531,90 @@ typedef struct {
 
 /* The scene upscaler is off after an error: the game's own stretch, and
    without the runtime's FXAA no anti-aliasing (the game's own is off). */
+static bool sf_filter_off;
+static uint64_t sf_world_stamp, sf_hud_stamp;
+// A later draw with the same shader may be a small auxiliary viewport.
+static bool sf_in_flight;
+bool sf_intro_filter(void);
+bool sf_intro_filter(void){ return !sf_in_flight; }
+
+static uint32_t sf_world_w;
+static uint64_t sf_size_stamp;
+static uint64_t sf_meteo_stamp;
+#include "o2n/sf_flight.h"
+static SfFlight sf_play;
+// Record one viewport per size class, not the allocation size of its texture.
+static void sf_view_sample(const NvnReplayState *rs) {
+    static uint64_t last[4];
+    int w=(int)rs->vp[0].width,h=(int)rs->vp[0].height;
+    if (w<320 || h<160 || w*9-h*16>36 || h*16-w*9>36) return;
+    if(w>(int)sf_graphics.width || h>(int)sf_graphics.height)return;
+    unsigned half=(w<(int)sf_graphics.min_w) + 2u*(rs->last_rt.ncolor>1);
+    if(last[half]==g_presents_seen)return;
+    last[half]=g_presents_seen;
+    O2N_INFO("P352: geometry frame %lu viewport %dx%d targets %u dst %u flight %u",
+             (unsigned long)g_presents_seen,w,h,(unsigned)rs->last_rt.ncolor,(unsigned)rs->last_rt.color[0].tex,(unsigned)sf_in_flight);
+}
+// P339 environment hints retained for RCAS scale only, never for flight.
+static void sf_meteo_draw(NvnReplayState *rs){
+    const DkViewport *v=&rs->vp[0];
+    if(rs->gkey_ps!=0x0f0b0892d2218cf0ull || rs->gkey_vs!=0x8b15d0678323bd4eull ||
+       !rs->have_rt || !rs->last_rt.ncolor) return;
+    if(!sf_meteo_stamp) O2N_INFO("P352: Meteo viewport %dx%d targets %u present %lu",(int)v->width,(int)v->height,(unsigned)rs->last_rt.ncolor,(unsigned long)g_presents_seen);
+    // Viewport can be a subpass. scene_stretch_find validates the actual input.
+    sf_meteo_stamp=g_presents_seen;
+    if(v->width>=sf_graphics.min_w && v->width<=sf_graphics.width &&
+       v->height>=sf_graphics.min_h && v->height<=sf_graphics.height){
+        sf_size_stamp=g_presents_seen;
+        sf_world_w=(unsigned)v->width;
+    }
+}
+static void sf_record_world(NvnReplayState *rs){
+    sf_world_stamp=g_presents_seen;
+    const DkViewport *v=&rs->vp[0];
+    static unsigned rejected;
+    if(v->width>=sf_graphics.min_w && v->width<=sf_graphics.width && v->height>=sf_graphics.min_h && v->height<=sf_graphics.height){
+        unsigned w=(unsigned)v->width,h=(unsigned)v->height;
+        if(w*9+36>=h*16 && h*16+36>=w*9){
+            sf_size_stamp=g_presents_seen;
+            sf_world_w=w;
+            return;
+        }
+    }
+    if(++rejected<6 || !(rejected%600))
+        O2N_INFO("P316: secondary world viewport %dx%d frame %lu count %u",(int)v->width,(int)v->height,(unsigned long)g_presents_seen,rejected);
+}
+uint32_t sf_recent_scene_width(void);
+uint32_t sf_recent_scene_width(void){
+    return sf_size_stamp && g_presents_seen-sf_size_stamp<=2 ? sf_world_w : 0;
+}
+/* Preserve campaign detection. Challenge uses larger batches for this HUD pair. */
+static bool sf_hud249(const NvnReplayState *rs,uint32_t count,uint32_t instances){
+    if(rs->gkey_ps!=0x08324eb8b7badfacull || instances!=1)return false;
+    return count<=6 || (rs->gkey_vs==0x21c5500ba6d9957full &&
+        (count==18 || count==30 || count==36));
+}
+
+static void sf_route247(NvnReplayState *rs,uint32_t count,uint32_t instances){
+    static uint64_t frame,ps[96],vs[96];
+    static unsigned n;
+    if(frame!=g_presents_seen){
+        frame=g_presents_seen;n=0;
+        O2N_INFO("P316: marker %lu world %lu hud %lu",(unsigned long)frame,
+           (unsigned long)(sf_meteo_stamp>sf_world_stamp?sf_meteo_stamp:sf_world_stamp),(unsigned long)sf_hud_stamp);
+    }
+    if(!rs->have_rt || !rs->last_rt.ncolor || n>=96)return;
+    for(unsigned j=0;j<n;j++)if(ps[j]==rs->gkey_ps && vs[j]==rs->gkey_vs)return;
+    ps[n]=rs->gkey_ps;vs[n++]=rs->gkey_vs;
+    O2N_INFO("P316: route %lu %016lx %016lx %u %u %u",(unsigned long)frame,
+        (unsigned long)rs->gkey_ps,(unsigned long)rs->gkey_vs,count,instances,
+        (unsigned)rs->last_rt.color[0].tex);
+}
+
+
 static void scene_stretch_off(void)
 {
+    sf_filter_off=true;
     O2N_ERR("NVN: upscale: off after that error; the game's stretch of its scene stays%s",
             g_o2n_gfx.scene_fxaa ? ", without FXAA (no anti-aliasing)" : "");
     o2n_up_failed();
@@ -15123,6 +15634,66 @@ static bool scene_shape_ok(uint32_t w, uint32_t h, uint32_t tw, uint32_t th)
     uint64_t want = ((uint64_t)w * th + tw / 2u) / tw; /* h at the target's shape */
     uint64_t off = want > h ? want - h : h - want;
     return off <= 2u + h / 64u;
+}
+
+static void sf_city(NvnQueueHost *q,uint32_t count,uint32_t instances) {
+    NvnReplayState *rs=&q->rs;
+    if(!rs->have_rt || !rs->last_rt.ncolor || instances!=1) return;
+    uint32_t dst=rs->last_rt.color[0].tex;
+    const NvnTexHost *t=nvn_tex_host(dst);
+    if(!t || !t->ok || t->width>sf_graphics.width || t->width<64) return;
+    static uint64_t frame,keys[128];
+    static unsigned n;
+    if(frame!=g_presents_seen){ frame=g_presents_seen;n=0; }
+    uint64_t key=rs->gkey_ps ^ ((uint64_t)dst<<32);
+    for(unsigned j=0;j<n;j++)if(keys[j]==key)return;
+    if(n>=128)return;
+    keys[n++]=key;
+    NvnProgHost *p=nvn_prog_host(rs->gprog[DkStage_Fragment]);
+    if(!p || p->state!=1)return;
+    for(uint32_t i=0;i<p->n;i++){
+        const NvnShader *s=p->sh[i];
+        if(!s || s->dk_stage!=DkStage_Fragment)continue;
+        for(uint32_t k=0;k<s->ntex && k<32;k++){
+            uint32_t sl=s->tex[k].slot;
+            if(sl&O2N_PACK_TEX_FROM_IMAGE)continue;
+            uint64_t hd=rs->tex[NVN_STAGE_FRAGMENT][sl&31];
+            const NvnRegEntry *e=hd ? nvn_reg_find(false,(uint32_t)(hd&0xfffffu)):NULL;
+            const NvnTexHost *x=e ? nvn_tex_host(e->slot):NULL;
+            if(count>6 && (!x || !x->ok || x->layers<=1)) continue;
+            bool ok=x && x->ok;
+            O2N_INFO("P316: city %lu ps %016lx dst %u %ux%u %x k %u src %u %ux%ux%u %x",
+                (unsigned long)frame,(unsigned long)rs->gkey_ps,dst,(unsigned)t->width,(unsigned)t->height,(unsigned)t->format,
+                k,ok?e->slot:0,ok?(unsigned)x->width:0,ok?(unsigned)x->height:0,ok?(unsigned)x->layers:0,ok?(unsigned)x->format:0);
+        }
+    }
+}
+
+static void sf_trace_scale(NvnQueueHost *q, uint32_t count, uint32_t instances)
+{
+    const NvnReplayState *rs = &q->rs;
+    if (count > 6 || instances != 1 || !rs->have_rt || !rs->last_rt.ncolor) return;
+    uint32_t dst = rs->last_rt.color[0].tex;
+    const NvnTexHost *t = nvn_tex_host(dst);
+    if (!t || !t->ok || ((t->width != 1280 || t->height != 720) && (t->width != 1920 || t->height != 1080))) return;
+    NvnProgHost *p = nvn_prog_host(rs->gprog[DkStage_Fragment]);
+    if (!p || p->state != 1) return;
+    for (uint32_t i=0; i<p->n; ++i) {
+        const NvnShader *s = p->sh[i];
+        if (!s || s->dk_stage != DkStage_Fragment) continue;
+        for (uint32_t k=0; k<s->ntex && k<16; ++k) {
+            uint32_t sl=s->tex[k].slot;
+            uint64_t hd=rs->tex[NVN_STAGE_FRAGMENT][sl & 31];
+            if (!hd || (sl & O2N_PACK_TEX_FROM_IMAGE)) continue;
+            const NvnRegEntry *e=nvn_reg_find(false,(uint32_t)(hd & 0xFFFFFu));
+            const NvnTexHost *x=e ? nvn_tex_host(e->slot) : NULL;
+            if (!x || !x->ok) continue;
+            O2N_INFO("P316: scale draw f %lu ps %016lx src %u %ux%u full %ux%u fmt %x dst %u fmt %x ntex %u",
+               (unsigned long)g_presents_seen,(unsigned long)fp_stage_key(q,DkStage_Fragment),
+               e->slot,(unsigned)x->width,(unsigned)x->height,(unsigned)x->full_w,(unsigned)x->full_h,
+               (unsigned)x->format,dst,(unsigned)t->format,(unsigned)s->ntex);
+        }
+    }
 }
 
 static bool scene_stretch_find(const NvnReplayState *rs, uint32_t count, uint32_t instances,
@@ -15157,7 +15728,10 @@ static bool scene_stretch_find(const NvnReplayState *rs, uint32_t count, uint32_
                                    ? NULL
                                    : nvn_reg_find(false, (uint32_t)(hd & 0xFFFFFu));
         const NvnTexHost *x = e ? nvn_tex_host(e->slot) : NULL;
-        if (!x || !x->ok || x->full_w != t->width || x->full_h != t->height) {
+        if (!x || !x->ok || x->width<sf_graphics.min_w || x->width>sf_graphics.width || x->height<sf_graphics.min_h || x->height>sf_graphics.height ||
+            x->width*9u+36u < x->height*16u || x->height*16u+36u < x->width*9u ||
+            x->format!=0x38 || x->layers!=1 ||
+            t->width!=1920 || t->height!=1080 || e->slot==ct->tex) {
             continue;
         }
         if (src && (x->width != w || x->height != h)) {
@@ -15239,6 +15813,22 @@ static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instan
     NvnReplayState *rs = &q->rs;
     uint32_t mode = g_o2n_gfx.scene_upscale;
     bool fxaa = g_o2n_gfx.scene_fxaa;
+    if (fp_stage_key(q,DkStage_Fragment)!=0x35ebccc529cc58a9ull) return false;
+    bool flight=sf_playing(&sf_play,g_presents_seen);
+    if (flight!=sf_in_flight) {
+        sf_in_flight=flight;
+        O2N_INFO("P352: common flight %u frame %lu matched %lu streak %u changed %lu",
+            (unsigned)flight,(unsigned long)g_presents_seen,(unsigned long)sf_play.matched,sf_play.streak,(unsigned long)sf_play.changed);
+        O2N_INFO("P316: flight %u present %lu world %lu hud %lu",(unsigned)flight,
+            (unsigned long)g_presents_seen,(unsigned long)(sf_meteo_stamp>sf_world_stamp?sf_meteo_stamp:sf_world_stamp),(unsigned long)sf_hud_stamp);
+    }
+    // Corneria intro. Bridge gaps between world draws until the first HUD.
+    // Keep sf_in_flight and the interpolation gate unchanged.
+    static bool seen_flight;
+    if (flight) seen_flight=true;
+    bool intro=!seen_flight && sf_world_stamp && g_presents_seen-sf_world_stamp<1500;
+    if ((!flight && !intro) || (flight && !sf_graphics.fsr)) return false;
+    mode=O2N_UP_FSR1;
     if (!scene_stretch_find(rs, count, instances, ss)) {
         return false;
     }
@@ -15260,12 +15850,18 @@ static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instan
     }
     ok = o2n_up_scene_ready(mode, fxaa, ss->t->format, ss->t->width, ss->t->height);
     GUARD_END(&g);
+    if(ok && intro){
+        static unsigned cs;
+        if(++cs==1 || cs%60==0)
+            O2N_INFO("P316: intro pipeline ready %u present %lu flight %u",cs,(unsigned long)g_presents_seen,(unsigned)sf_in_flight);
+    }
     if (!ok) {
         /* The set-up failed: told once by the upscaler. */
         if (fxaa) {
             ONCE("NVN: upscale: the game's stretch of its scene stays, without FXAA (no "
                  "anti-aliasing)");
         }
+        sf_filter_off=true;
         g_o2n_gfx.scene_upscale = 0;
         g_o2n_gfx.scene_fxaa = false;
         return false;
@@ -15330,6 +15926,22 @@ static void scene_stretch_end(NvnQueueHost *q, const SceneStretch *ss)
         /* What this queue's texture cache holds of the target is old now. */
         dkCmdBufBarrier(q->cb, DkBarrier_None, DkInvalidateFlags_Image);
         g_ss_done++;
+        // Count only frames for which the filtered stretch succeeded.
+        static uint32_t prev_w,prev_h,reduced,changes,low,high;
+        if(prev_w!=ss->w || prev_h!=ss->h){
+            if(++changes<=12 || changes%60==0)
+                O2N_INFO("P316: DRS change %u present %lu %ux%u",changes,(unsigned long)g_presents_seen,ss->w,ss->h);
+            prev_w=ss->w;prev_h=ss->h;
+        }
+        if(ss->w<sf_graphics.width || ss->h<sf_graphics.height)reduced++;
+        if(!low || ss->w<low)low=ss->w;
+        if(ss->w>high)high=ss->w;
+        if(!(g_ss_done%120)){
+            O2N_INFO("P316: DRS window %u width %u..%u reduced %u/120 changes_total %u",g_ss_done,low,high,reduced,changes);
+            reduced=low=high=0;
+        }
+        if (g_ss_done<=2 || !(g_ss_done%300))
+            O2N_INFO("P316: filtered %u mode %u present %lu",g_ss_done,ss->mode,(unsigned long)g_presents_seen);
     } else {
         ONCE("NVN: upscale: the scene upscaler did not run after its draw was shrunk: that "
              "frame shows the scene small in a corner");
@@ -16288,6 +16900,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         for (uint32_t i = 0; i < n; i++) {
             color_seen_note(q, r->color[i].tex, &r->color[i].view);
+            if (g_presents_seen <= 2400) sf159_trace(r->color[i].tex, 4, 0, i);
             wlog_tex(q, W_COLOR, r->color[i].tex, &r->color[i].view, NULL);
             static bool slice_noted;
             if (view_slice(&r->color[i]) && !slice_noted) {
@@ -16505,6 +17118,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
             dkCmdBufBindVtxBuffers(cb, r->slot, &e, 1);
             rs->vbuf_addr[r->slot] = r->addr;
+            rs->sf_vbytes[r->slot] = e.size;
             rs->vtx_ok &= r->addr != 0;
         }
         break;
@@ -16666,15 +17280,53 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             if (!ui_layer && o2n_fg_ui_peek()) {
                 ui_other_draw(q);
             }
+            if (rs->gkey_ps==0xe26c89cc082f4a8dull && rs->gkey_vs==0x2e945ae2160fed37ull)
+            {
+                sf_record_world(rs);
+            }
+
+            sf_meteo_draw(rs);
+            if(rs->have_rt && rs->last_rt.ncolor && r->count>6 &&
+               g_presents_seen && !(g_presents_seen%300)){
+                sf_view_sample(rs);
+            }
+            if(rs->have_rt && rs->last_rt.ncolor>=2 && r->count>6)
+                sf_geometry(&sf_play,g_presents_seen,rs->gkey_ps,r->count,r->instances);
+            if(rs->have_rt && rs->last_rt.ncolor)
+                sf_observe(&sf_play,g_presents_seen,rs->gkey_ps,rs->gkey_vs,
+                           r->count,r->instances,rs->last_rt.color[0].tex);
+            if (sf_hud249(rs,r->count,r->instances))
+                sf_hud_stamp=g_presents_seen;
+            if(g_presents_seen && !(g_presents_seen%150))sf_route247(rs,r->count,r->instances);
             mk_counts(r->count, r->instances);
+            if(sf_in_flight && !(g_presents_seen%150))sf_city(q,r->count,r->instances);
+            if(sf_in_flight && sf_start && rs->gkey_ps==0xacf25e164c450edfull){
+                uint64_t dt=g_presents_seen-sf_start;
+                if(dt>=300 && dt<303)sf_hdr_probe(cb,rs,0);
+                if(dt>=1350 && dt<1353)sf_hdr_probe(cb,rs,1);
+                if(dt>=1440 && dt<1443)sf_hdr_probe(cb,rs,2);
+            }
+            if(sf_in_flight && sf_hud249(rs,r->count,r->instances)){
+                if(!sf_start)sf_start=g_presents_seen;
+                uint64_t dt=g_presents_seen-sf_start;
+                if((dt>=300 && dt<303) || (dt>=1350 && dt<1353))sf_vol_capture(cb,dt>=1350);
+                if(dt>=1440 && dt<1443)sf_vol_capture(cb,2);
+            }
+            if (g_presents_seen && !(g_presents_seen % 300))
+                sf_trace_scale(q,r->count,r->instances);
             SceneStretch ss;
-            bool up = !rs->fold_n && (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
+            bool up = !rs->fold_n && !sf_filter_off && r->count<=6 && r->instances==1 &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             c0_base_instance(cb, rs, r->base_instance);
             for (uint32_t c = 0, nc = FOLD_COPIES(rs); c < nc; c++) {
                 fold_copy(q, c);
                 dkCmdBufDraw(cb, (DkPrimitive)r->prim, r->count, r->instances, r->first,
                              r->base_instance);
+            }
+            if(!g_presents_seen && rs->have_rt && rs->last_rt.ncolor) {
+                uint64_t frag=fp_stage_key(q,DkStage_Fragment);
+                if(frag==0x9a8fcf70c76b3042ull || frag==0x49587203c03f9082ull)
+                    sf_capture(cb,&rs->last_rt.color[0],frag==0x49587203c03f9082ull,rs,1,r->count,r->instances,0);
             }
             vp_scene_draw(&rs->vp[0]);
             if (up) {
@@ -16691,6 +17343,29 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_DRAW_IDX: {
         const RecDrawIdx *r = pl;
+        /* One diagnostic boundary before the first atlas draw. Keep the
+           fence alive after timeout and skip any pending event wait. */
+        if(!g_presents_seen && r->count==42 && r->instances==1 &&
+           rs->have_rt && rs->last_rt.ncolor &&
+           fp_stage_key(q,DkStage_Fragment)==0x9a8fcf70c76b3042ull) {
+            static unsigned tried;
+            static DkFence fence;
+            const NvnTexHost *target=nvn_tex_host(rs->last_rt.color[0].tex);
+            if(target && target->format==1 && target->width==4096 && target->height==11264 &&
+               !__atomic_exchange_n(&tried,1,__ATOMIC_ACQ_REL)){
+                if(q->ev_wait || ev_wait_ahead(&g_rings[q-g_nvn.queues]) || dkQueueIsInErrorState(q->q)){
+                    O2N_INFO("P316: glyph sync skipped");
+                }else{
+                    uint64_t start=armGetSystemTick();
+                    dkCmdBufSignalFence(cb,&fence,true);
+                    list_split(q);
+                    dkQueueFlush(q->q);
+                    DkResult result=dkFenceWait(&fence,50000000);
+                    O2N_INFO("P316: glyph sync ok %u us %lu",(unsigned)(result==DkResult_Success),
+                             (unsigned long)(armTicksToNs(armGetSystemTick()-start)/1000));
+                }
+            }
+        }
         rs->rt_written = rs->rt_drawn = 1;
         bool ready = draw_ready(q, r->prim);
         if (!ready && g_skip_last && g_skip_logged < 8) {
@@ -16710,9 +17385,42 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             if (!ui_layer && o2n_fg_ui_peek()) {
                 ui_other_draw(q);
             }
+            if (rs->gkey_ps==0xe26c89cc082f4a8dull && rs->gkey_vs==0x2e945ae2160fed37ull)
+            {
+                sf_record_world(rs);
+            }
+
+            sf_meteo_draw(rs);
+            if(rs->have_rt && rs->last_rt.ncolor && r->count>6 &&
+               g_presents_seen && !(g_presents_seen%300)){
+                sf_view_sample(rs);
+            }
+            if(rs->have_rt && rs->last_rt.ncolor>=2 && r->count>6)
+                sf_geometry(&sf_play,g_presents_seen,rs->gkey_ps,r->count,r->instances);
+            if(rs->have_rt && rs->last_rt.ncolor)
+                sf_observe(&sf_play,g_presents_seen,rs->gkey_ps,rs->gkey_vs,
+                           r->count,r->instances,rs->last_rt.color[0].tex);
+            if (sf_hud249(rs,r->count,r->instances))
+                sf_hud_stamp=g_presents_seen;
+            if(g_presents_seen && !(g_presents_seen%150))sf_route247(rs,r->count,r->instances);
             mk_counts(r->count, r->instances);
+            if(sf_in_flight && !(g_presents_seen%150))sf_city(q,r->count,r->instances);
+            if(sf_in_flight && sf_start && rs->gkey_ps==0xacf25e164c450edfull){
+                uint64_t dt=g_presents_seen-sf_start;
+                if(dt>=300 && dt<303)sf_hdr_probe(cb,rs,0);
+                if(dt>=1350 && dt<1353)sf_hdr_probe(cb,rs,1);
+                if(dt>=1440 && dt<1443)sf_hdr_probe(cb,rs,2);
+            }
+            if(sf_in_flight && sf_hud249(rs,r->count,r->instances)){
+                if(!sf_start)sf_start=g_presents_seen;
+                uint64_t dt=g_presents_seen-sf_start;
+                if((dt>=300 && dt<303) || (dt>=1350 && dt<1353))sf_vol_capture(cb,dt>=1350);
+                if(dt>=1440 && dt<1443)sf_vol_capture(cb,2);
+            }
+            if (g_presents_seen && !(g_presents_seen % 300))
+                sf_trace_scale(q,r->count,r->instances);
             SceneStretch ss;
-            bool up = !rs->fold_n && (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
+            bool up = !rs->fold_n && !sf_filter_off && r->count<=6 && r->instances==1 &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             if (g_o2n_gfx.diagnostics && look_turn()) {
                 note_uncached_buf(r->ib, 2, "index");
@@ -16723,6 +17431,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                 fold_copy(q, c);
                 dkCmdBufDrawIndexed(cb, (DkPrimitive)r->prim, r->count, r->instances, 0,
                                     r->base_vertex, r->base_instance);
+            }
+            if(!g_presents_seen && rs->have_rt && rs->last_rt.ncolor) {
+                uint64_t frag=fp_stage_key(q,DkStage_Fragment);
+                if(frag==0x9a8fcf70c76b3042ull || frag==0x49587203c03f9082ull)
+                    sf_capture(cb,&rs->last_rt.color[0],frag==0x49587203c03f9082ull,rs,2,r->count,r->instances,r->count>=28?r->ib:0);
             }
             vp_scene_draw(&rs->vp[0]);
             if (up) {
@@ -16747,6 +17460,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                 dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, r->indirect);
             }
             g_split[q - g_nvn.queues].indirect++;
+            if(!g_presents_seen && rs->have_rt && rs->last_rt.ncolor) {
+                uint64_t frag=fp_stage_key(q,DkStage_Fragment);
+                if(frag==0x9a8fcf70c76b3042ull || frag==0x49587203c03f9082ull)
+                    sf_capture(cb,&rs->last_rt.color[0],frag==0x49587203c03f9082ull,rs,3,0,0,r->indirect);
+            }
         }
         break;
     }
@@ -16761,6 +17479,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                 dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, r->indirect);
             }
             g_split[q - g_nvn.queues].indirect++;
+            if(!g_presents_seen && rs->have_rt && rs->last_rt.ncolor) {
+                uint64_t frag=fp_stage_key(q,DkStage_Fragment);
+                if(frag==0x9a8fcf70c76b3042ull || frag==0x49587203c03f9082ull)
+                    sf_capture(cb,&rs->last_rt.color[0],frag==0x49587203c03f9082ull,rs,4,0,0,r->indirect);
+            }
         }
         break;
     }
@@ -16804,6 +17527,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (rs->sbuf_missing & 2) {
             sbuf_skip(q, "dispatch");
             break;
+        }
+
+        if(cs && cs->key==0x1002069a331cededULL && sf_start){
+            uint64_t dt=g_presents_seen-sf_start;
+            if(dt==300 || dt==1350 || dt==1440)sf_before_cs(cb,rs,dt==300?0:dt==1350?1:2);
         }
         if (cs && cs->scratch > q->scratch) {
             oq_big();
@@ -16956,6 +17684,12 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             ONCE("NVN: a texture copy with a texture that has no image; skipped");
             break;
         }
+        if (g_presents_seen && !(g_presents_seen % 300) &&
+            (r->mark == REC_T2T_DLSS || window_stretch(r)))
+            O2N_INFO("P316: scale copy f %lu dlss %u src %u %dx%d dst %u %dx%d window %u",
+                (unsigned long)g_presents_seen,(unsigned)(r->mark==REC_T2T_DLSS),
+                r->src.tex,r->sr.width,r->sr.height,r->dst.tex,r->dr.width,r->dr.height,
+                (unsigned)window_tex(r->dst.tex));
         color_seen_note(q, r->dst.tex, &r->dst.view);
         if ((g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
             (r->mark == REC_T2T_DLSS || (g_o2n_gfx.window_copy && window_stretch(r))) &&
@@ -17187,6 +17921,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         mk_mark(q, true);
         mk_indirect(q, r->addr);
         bool oq = oq_start(q, cs ? cs->key : 0);
+
+        if(cs && cs->key==0x1002069a331cededULL && sf_start){
+            uint64_t dt=g_presents_seen-sf_start;
+            if(dt==300 || dt==1350 || dt==1440)sf_before_cs(cb,rs,dt==300?0:dt==1350?1:2);
+        }
         dkCmdBufDispatchComputeIndirect(cb, r->addr);
         if (oq) {
             oq_end(q);
@@ -18772,7 +19511,7 @@ static uint32_t present_fg(NvnQueueHost *q, NvnWinHost *w, const NvnTexHost *t,
         bool pair = o2n_fg_push(cb, ready, &sv, sr, &copied, ui, t);
         if (make0) {
             const DkImage *src = pair ? o2n_fg_generate(cb, 1.0f / (float)k, true) : o2n_fg_real();
-            fg_show(cb, w, img, src);
+            fg_show(cb, w, img, src ? src : o2n_fg_real());
         } else if (pair) {
             /* Slot 0 shows nothing: the push alone. Without a pair (only
                when limitlessNX breaks its warm-up rule, o2n_fg_push) it
@@ -18912,6 +19651,45 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
     if (!stall_ms && !hold && w->shown_interval == 1 && g_nvn_present_game && o2n_fg_on() &&
         !o2n_fg_paused()) {
         k = fg_k(o2n_fg_fill(1), 0);
+    }
+    /* Star Fox v131072. Measure eligible presents even with FG disabled.
+       Require fresh world + HUD and the confirmed 720p crop. No FS or GPU
+       allocation here. Fixed conservative HUD zones in warp, no dynamic mask yet. */
+    {
+        static unsigned samples, valid, active, interval1, stalls, cinema, allowed;
+        static SfWarmup warm;
+        static uint64_t retry;
+        static bool budget,previous_budget;
+        uint64_t frame=g_presents_seen;
+        sf_context(&sf_play,frame,o2n_fg_paused(),sf_in_flight && sf_playing(&sf_play,frame));
+        unsigned kind=sf_fg_scene(&sf_play,frame,sf_graphics.fg,sf_in_flight);
+        bool clear=!stall_ms && !hold && w->shown_crop[2]==1280 &&
+                   w->shown_crop[3]==720 && !o2n_fg_paused() &&
+                   g_nvn_present_game && (w->shown_interval==1 ||
+                   (kind==2 && w->shown_interval==2 && k==2));
+        if(kind==2 && clear && (!retry || frame>=retry || (budget && warm.kind!=2))){
+            uint64_t cap=0,used=0;
+            budget=R_SUCCEEDED(svcGetInfo(&cap,InfoType_TotalMemorySize,CUR_PROCESS_HANDLE,0)) &&
+                   R_SUCCEEDED(svcGetInfo(&used,InfoType_UsedMemorySize,CUR_PROCESS_HANDLE,0)) &&
+                   cap>=used && cap-used>=(128ull<<20);
+            if(!retry || budget!=previous_budget)
+                O2N_INFO("P352: cinematic budget %u free %lu MiB frame %lu",
+                    (unsigned)budget,(unsigned long)(cap>=used?(cap-used)>>20:0),(unsigned long)frame);
+            previous_budget=budget;
+            retry=frame+30;
+        }
+        bool eligible=sf_ready(&warm,frame,kind,clear && (kind!=2 || budget));
+        k=(eligible && o2n_fg_on())?2u:0u;
+        samples++;valid+=kind==1;active+=eligible;interval1+=w->shown_interval==1;
+        cinema+=kind==2; allowed+=kind==2 && k;
+        stalls+=stall_ms!=0 || hold!=0;
+        if(samples==300){
+            O2N_INFO("P316: FG probe present %lu scene %u eligible %u interval1 %u stalls %u crop %dx%d",
+                      (unsigned long)frame,valid,active,interval1,stalls,w->shown_crop[2],w->shown_crop[3]);
+            O2N_INFO("P352: mode %u present %lu cinematic %u requested %u",
+                     (unsigned)sf_graphics.fg,(unsigned long)frame,cinema,allowed);
+            samples=valid=active=interval1=stalls=cinema=allowed=0;
+        }
     }
     /* frame_generation_ui: a frame without a copy of the picture (none of
        the listed shaders ran: a map or menu drawn another way, whose UI no
@@ -19105,6 +19883,7 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx, const int3
     big_idle(w->presents);
     __atomic_add_fetch(&g_o2n_gfx.frames, 1, __ATOMIC_RELAXED);
     uint64_t now = armGetSystemTick();
+    o2n_gfx_vi_present(w->presents, now);
     g_ovl.have_last = true;
     g_ovl.last_q = qslot;
     g_ovl.last_w = wslot;
@@ -20028,6 +20807,7 @@ static struct {
     O2nPassTable pt;
     struct { /* the window: frames read since the last summary */
         uint64_t first, frames, cpu, busy, late, untimed, hist[7];
+        uint64_t over40, worst, recent[30], sum30, worst30;
         uint64_t gpu0, gpu1, tick0, tick1; /* first and last frame end, GPU and CPU */
         /* A frame's GPU end (ns) minus its present on the CPU clock (ns),
            smallest and largest, and how many: with the two clocks started
@@ -23388,6 +24168,10 @@ static void fp_window_log(void)
     }
     uint64_t avg = armTicksToNs(g_fp.w.cpu) / n / 100000ull;
     const uint64_t *h = g_fp.w.hist;
+    O2N_INFO("SF cadence start %lu count %lu over40 %lu worst_us %lu slow30_us %lu",
+             (unsigned long)g_fp.w.first,(unsigned long)n,(unsigned long)g_fp.w.over40,
+             (unsigned long)(armTicksToNs(g_fp.w.worst)/1000),
+             (unsigned long)(armTicksToNs(g_fp.w.worst30)/1000));
     O2N_INFO("frame pacing: frames %lu-%lu: %lu.%lu ms between presents on average; under 20 ms "
              "%lu, 20-34 %lu, 34-50 %lu, 50-67 %lu, 67-100 %lu, 100-200 %lu, 200 or more %lu",
              (unsigned long)g_fp.w.first, (unsigned long)(g_fp.w.first + n - 1),
@@ -24296,6 +25080,13 @@ static void fp_read(uint64_t r)
         k++;
     }
     g_fp.w.hist[k]++;
+    const unsigned sfidx=(g_fp.w.frames-1)%30;
+    g_fp.w.sum30 -= g_fp.w.recent[sfidx];
+    g_fp.w.recent[sfidx] = cpu;
+    g_fp.w.sum30 += cpu;
+    if (g_fp.w.frames>=30 && g_fp.w.sum30>g_fp.w.worst30) g_fp.w.worst30=g_fp.w.sum30;
+    if (cpu>g_fp.w.worst) g_fp.w.worst=cpu;
+    if (armTicksToNs(cpu)>40000000ull) ++g_fp.w.over40;
     if (late || !timed) {
         g_fp.w.late++;
         g_fp.gap_r = 0;
@@ -27009,6 +27800,15 @@ void o2n_nvn_mem_status(bool final)
         /* No lazy memory (a game that maps its memory itself): the pools'
            page counts mean nothing, the largest textures still do. */
         top_log();
+        if(final) {
+            for(uint32_t s=1,top=nvn_pools_top();s<=top;s++){
+                const NvnPoolHost *p=&g_nvn.pools[s-1];
+                uint64_t a=(uintptr_t)p->cpu;
+                if (!p->used || !a || (p->size!=(32ull<<20) && p->size!=(112ull<<20))) continue;
+                uint64_t out=o2n_gb_out(&g_o2n_gb,a,p->size);
+                O2N_INFO("P316: slot %u flags %x MiB %u out %lu gpu %lu dropped %lu calls %u seen %u",s,(unsigned)p->flags,(unsigned)(p->size>>20),(unsigned long)(out>>10),(unsigned long)(p->win_bytes>>10),(unsigned long)(p->dropped>>10),sf_count[s-1],sf_units[s-1]/4);
+            }
+        }
         own_census(final);
         return;
     }

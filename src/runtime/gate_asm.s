@@ -102,3 +102,70 @@ o2n_game_entry:
     bl   o2n_gate_on_return
     b    .
     .size o2n_game_entry, . - o2n_game_entry
+
+// Guest codec functions follow AAPCS64. A trapped SVC preserves *all*
+// vector registers, including the caller-saved ones. Only codec calls
+// cross this boundary. Decode on the manager's own reserved work stack.
+    .global o2n_opus_call
+    .type o2n_opus_call, %function
+    .balign 16
+o2n_opus_call:
+    stp x19, x30, [sp, #-16]!
+    mov x19, sp
+    cbz x2, 1f
+    mov sp, x2
+1:
+    sub sp, sp, #0x220
+    mrs x9, fpcr
+    mrs x10, fpsr
+    str x9, [sp, #0x200]
+    str x10, [sp, #0x208]
+    str x18, [sp, #0x210]
+    stp q0, q1, [sp, #0]
+    stp q2, q3, [sp, #32]
+    stp q4, q5, [sp, #64]
+    stp q6, q7, [sp, #96]
+    stp q8, q9, [sp, #128]
+    stp q10, q11, [sp, #160]
+    stp q12, q13, [sp, #192]
+    stp q14, q15, [sp, #224]
+    stp q16, q17, [sp, #256]
+    stp q18, q19, [sp, #288]
+    stp q20, q21, [sp, #320]
+    stp q22, q23, [sp, #352]
+    stp q24, q25, [sp, #384]
+    stp q26, q27, [sp, #416]
+    stp q28, q29, [sp, #448]
+    stp q30, q31, [sp, #480]
+    mov x16, x0
+    mov x17, x1
+    ldp x0, x1, [x17]
+    ldp x2, x3, [x17, #16]
+    ldp x4, x5, [x17, #32]
+    ldp x6, x7, [x17, #48]
+    blr x16
+    ldp q0, q1, [sp, #0]
+    ldp q2, q3, [sp, #32]
+    ldp q4, q5, [sp, #64]
+    ldp q6, q7, [sp, #96]
+    ldp q8, q9, [sp, #128]
+    ldp q10, q11, [sp, #160]
+    ldp q12, q13, [sp, #192]
+    ldp q14, q15, [sp, #224]
+    ldp q16, q17, [sp, #256]
+    ldp q18, q19, [sp, #288]
+    ldp q20, q21, [sp, #320]
+    ldp q22, q23, [sp, #352]
+    ldp q24, q25, [sp, #384]
+    ldp q26, q27, [sp, #416]
+    ldp q28, q29, [sp, #448]
+    ldp q30, q31, [sp, #480]
+    ldr x18, [sp, #0x210]
+    ldr x9, [sp, #0x200]
+    ldr x10, [sp, #0x208]
+    msr fpcr, x9
+    msr fpsr, x10
+    mov sp, x19
+    ldp x19, x30, [sp], #16
+    ret
+    .size o2n_opus_call, . - o2n_opus_call

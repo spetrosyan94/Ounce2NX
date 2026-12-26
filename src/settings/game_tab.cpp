@@ -285,7 +285,33 @@ class GraphicsPage : public SettingsPage
     {
         const O2nGameInfo* gi = m->gi;
         bool sized = m->loaded && o2n_graphics_rows(gi);
-        if (sized) {
+        if (m->loaded && gi->title_id == 0x0100839f67bb0000ULL) {
+            addChoice("Render resolution",
+                      {[] { return Choices{"832x468", "896x504", "928x522"}; },
+                       [](const O2nConfig& c) { return (int)c.sf_width; },
+                       [this](int i) { m->cfg.sf_width = (uint8_t)i; },
+                       [] { return std::string("Maximum internal scene size. Higher values use more memory."); }});
+            addChoice("Dynamic resolution",
+                      {[] { return Choices{"Off", "87.5% minimum", "93.75% minimum"}; },
+                       [](const O2nConfig& c) { return (int)c.sf_drs; },
+                       [this](int i) { m->cfg.sf_drs = (uint8_t)i; },
+                       [] { return std::string("Lowest allowed scale per axis. Off locks the scene to the selected maximum."); }});
+            addChoice("FSR 1 + RCAS",
+                      {[] { return Choices{"Off", "On"}; },
+                       [](const O2nConfig& c) { return (int)c.sf_fsr; },
+                       [this](int i) { m->cfg.sf_fsr = (uint8_t)i; },
+                       [] { return std::string("Flight only. Off uses the original scene stretch."); }});
+            addChoice("Frame generation",
+                      {[] { return Choices{"Off", "Gameplay", "Full (Experimental)"}; },
+                       [](const O2nConfig& c) { return (int)c.sf_fg; },
+                       [this](int i) { m->cfg.sf_fg = (uint8_t)i; },
+                       [] { return std::string("Gameplay covers flight. Full is experimental and may skip cutscenes when memory is low."); }});
+            addChoice("Local shadows",
+                      {[] { return Choices{"1024x512", "1536x768"}; },
+                       [](const O2nConfig& c) { return (int)c.sf_shadow; },
+                       [this](int i) { m->cfg.sf_shadow = (uint8_t)i; },
+                       [] { return std::string("Local shadow atlas. The larger atlas requires additional memory."); }});
+        } else if (sized) {
             addChoice("Render resolution",
                       {[this] { return sizes(0); },
                        [gi](const O2nConfig& c) { return (int)o2n_render_choice(gi, &c); },

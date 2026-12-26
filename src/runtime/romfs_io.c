@@ -1,3 +1,4 @@
+#include <string.h>
 /* RomFS reads on game threads (GAME_THREAD_OBJS: -mgeneral-regs-only, no
    libnx or libc state). See o2n/romfs_io.h. */
 
@@ -29,6 +30,35 @@ static O2nRomfsServe *g_serves[O2N_ROMFS_IMAGES] = {&g_base};
 static O2nRomfsLazy *g_base_lazy;
 static uint32_t g_short_logged, g_pad_logged, g_end_logged, g_touched;
 static uint64_t g_reads, g_bytes;
+static uint64_t sf_in,sf_out,sf_err,sf_start,sf_end,sf_off,sf_len,sf_rc,sf_bin,sf_bout;
+#define SF_GET(x) __atomic_load_n(&(x),__ATOMIC_RELAXED)
+#define SF_SET(x,y) __atomic_store_n(&(x),(y),__ATOMIC_RELAXED)
+#define SF_INC(x) __atomic_add_fetch(&(x),1,__ATOMIC_RELAXED)
+/* Observed overlap at read entry, not proof of device contention. */
+uint32_t sf_writers, sf_shader_writers, sf_write_seq;
+static uint32_t sf_sd[4][8][257];
+static uint64_t sf_us[4][8], sf_bytes[4][8];
+static void sf_sdreport(void) {
+    for(unsigned w=0;w<4;w++) for(unsigned k=0;k<8;k++){
+        uint32_t bins[257],total=0,cum=0;
+        for(unsigned j=0;j<257;j++){bins[j]=SF_GET(sf_sd[w][k][j]);total+=bins[j];}
+        if(!total) continue;
+        unsigned p=0;
+        for(;p<257;p++){cum+=bins[p];if((uint64_t)cum*100>=(uint64_t)95*total) break;}
+        O2N_INFO("P316: SD %u %u %u %lu %lu %u",w,k,total,(unsigned long)SF_GET(sf_bytes[w][k]),(unsigned long)SF_GET(sf_us[w][k]),p);
+    }
+}
+bool sf_recent_read(void)
+{
+    uint64_t end = SF_GET(sf_end);
+    return SF_GET(sf_in) != SF_GET(sf_out) || (end && armGetSystemTick()-end < 38400u);
+}
+void sf_report(void) {
+    sf_sdreport();
+    uint64_t a=SF_GET(sf_start),b=SF_GET(sf_end),now=armGetSystemTick();
+    O2N_INFO("P316: FS in %lu out %lu errors %lu lastRc %lx file %lu/%lu startAgeMs %lu endAgeMs %lu off %lx size %lx",SF_GET(sf_in),SF_GET(sf_out),SF_GET(sf_err),SF_GET(sf_rc),SF_GET(sf_bin),SF_GET(sf_bout),a?(now-a)/19200:0,b?(now-b)/19200:0,SF_GET(sf_off),SF_GET(sf_len));
+}
+
 static uint64_t g_read_ticks, g_read_max; /* time in reads; the longest since asked */
 /* The overlay pack (o2n/romfs.h), base game only: its ranges, its file
    object, which ranges were read already (each one's first read is
@@ -640,7 +670,25 @@ static uint32_t own_read(const O2nRomfsServe *s, uint32_t entry, uint64_t off, u
     while (done < size) {
         uint64_t got = 0;
         bool open_failed;
-        uint32_t rc = file_read(s, h, off + done, addr + done, size - done, &got, &open_failed);
+        bool zip = s == &g_base && !strcmp(name_of(s,entry),"data.zip");
+        unsigned w = (!!SF_GET(sf_writers)) | ((!!SF_GET(sf_shader_writers)) << 1);
+        uint32_t serial=SF_GET(sf_write_seq);
+        uint64_t began = armGetSystemTick();
+        SF_INC(sf_bin); uint32_t rc = file_read(s, h, off + done, addr + done, size - done, &got, &open_failed); SF_INC(sf_bout);
+        if(zip && !rc && got) {
+            uint64_t us = armTicksToNs(armGetSystemTick()-began)/1000;
+            if (got>524288) {
+                uint32_t delta=SF_GET(sf_write_seq)-serial;
+                O2N_INFO("P316: big %lx %lu %lu %u %u", (unsigned long)(off+done),
+                         (unsigned long)got, (unsigned long)us, w, delta);
+            }
+            unsigned k = got<=65536 ? 0 : got==131072 ? 1 : got==524288 ? 2 :
+                         got<524288 ? 3 : got==1048576 ? 4 : got==2097152 ? 5 :
+                         got==4194304 ? 6 : 7;
+            __atomic_fetch_add(&sf_bytes[w][k],got,__ATOMIC_RELAXED);
+            __atomic_fetch_add(&sf_us[w][k],us,__ATOMIC_RELAXED);
+            SF_INC(sf_sd[w][k][us>=256000 ? 256 : us/1000]);
+        }
         if (rc && open_failed) {
             return rc;
         }
@@ -698,7 +746,7 @@ uint32_t o2n_romfs_io_read_entry(const O2nRomfsServe *s, uint32_t entry, uint64_
     return own_read(s, entry, off, addr, size);
 }
 
-uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size)
+static uint32_t sf_body(void *ctx, uint64_t off, uint64_t addr, uint64_t size)
 {
     O2nRomfsServe *s = (O2nRomfsServe *)ctx;
     const O2nRomfsImage *img = s ? __atomic_load_n(&s->img, __ATOMIC_ACQUIRE) : NULL;
@@ -769,4 +817,12 @@ uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size
     __atomic_add_fetch(&s->reads, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s->bytes, asked, __ATOMIC_RELAXED);
     return 0;
+}
+
+uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size) {
+    SF_INC(sf_in); SF_SET(sf_start,armGetSystemTick()); SF_SET(sf_off,off); SF_SET(sf_len,size);
+    uint32_t rc=sf_body(ctx,off,addr,size);
+    if(rc){ SF_INC(sf_err); SF_SET(sf_rc,rc); }
+    SF_SET(sf_end,armGetSystemTick()); SF_INC(sf_out);
+    return rc;
 }

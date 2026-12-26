@@ -462,6 +462,7 @@ typedef struct {
     uint64_t *seen;     /* shader code pools: 256-byte units of keyed code (NC_SHADER_SEEN) */
     uint64_t dropped;   /* bytes given back from it with their data (keyed shader code, discard pool) */
     uint32_t prekeyed;  /* shader code pools: its shader file was looked for (nvn.c code_pool_prekey) */
+    uint32_t sf_shader_kib; /* service thread, successful shader drops only */
     uint64_t lr;        /* the game's call that made it (memory status: the largest pools) */
     uint64_t vwin[2];   /* virtual pools: the 2 MiB windows asked for so far (first 128) */
     uint64_t vbig;      /* virtual pools: the largest range asked for at once */
@@ -904,6 +905,7 @@ typedef struct {
        nvn_dk.c vtx_check: a draw whose attributes read a buffer slot with
        no buffer. */
     uint64_t vbuf_addr[16];
+    uint32_t sf_vbytes[16];
     uint32_t vattr[32];
     uint32_t nvattr;
     /* vtx_check found these good: checked again only after an attribute
