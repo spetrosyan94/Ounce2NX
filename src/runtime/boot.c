@@ -1,4 +1,3 @@
-#include "o2n/starfox.h"
 #include "o2n/boot.h"
 
 #include <switch.h>
@@ -170,31 +169,6 @@ static uint8_t *read_file(const char *path, size_t *len, size_t limit)
     return buf;
 }
 
-static FILE *open_input(const char *path, uint64_t *size)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        return NULL;
-    }
-    /* A buffered large read becomes many small file-system requests. */
-    setvbuf(f, NULL, _IONBF, 0);
-    struct stat st;
-    if (fstat(fileno(f), &st) != 0 || st.st_size <= 0) {
-        fclose(f);
-        return NULL;
-    }
-    *size = (uint64_t)st.st_size;
-    return f;
-}
-
-static bool read_at(void *ctx, uint64_t offset, void *dst, size_t size)
-{
-    FILE *f = ctx;
-    off_t pos = (off_t)offset;
-    return pos >= 0 && (uint64_t)pos == offset && fseeko(f, pos, SEEK_SET) == 0 &&
-           fread(dst, 1, size, f) == size;
-}
-
 static void cleanup(void)
 {
     uint32_t rc;
@@ -219,18 +193,6 @@ static void cleanup(void)
         }
         uint32_t self_rc;
         Handle self = o2n_loader_self(&self_rc);
-        for (uint32_t m = 0; m < g_b.lay.count; m++) {
-            const O2nModuleLayout *ml = &g_b.lay.mod[m];
-            if (!ml->stub_size) {
-                continue;
-            }
-            rc = svcUnmapProcessCodeMemory(self, g_b.dst + ml->stub_offset,
-                                           g_b.src + ml->stub_offset, ml->stub_size);
-            if (R_FAILED(rc)) {
-                O2N_ERR("cleanup: unmap the stubs of %s: 0x%x", ml->name, rc);
-                g_b.heap = false;
-            }
-        }
         rc = svcUnmapProcessCodeMemory(self, g_b.dst + g_b.lay.patch_offset,
                                        g_b.src + g_b.lay.patch_offset, g_b.lay.patch_size);
         if (R_FAILED(rc)) {
@@ -1378,7 +1340,6 @@ static void supervise(Handle game_thread)
                 static uint64_t last_reads, last_bytes, last_ticks;
                 uint64_t reads, bytes, ticks = o2n_romfs_io_ticks();
                 o2n_romfs_io_stats(&reads, &bytes);
-                extern void sf_report(void); sf_report();
                 uint64_t longest = o2n_romfs_io_take_max();
                 if (reads != last_reads) {
                     uint32_t fread, ftotal;
@@ -1424,23 +1385,6 @@ static void supervise(Handle game_thread)
             }
         }
         g_o2n_step = "log write";
-        /* P316: yield only the normal supervisor pump, never urgent flushes.
-           Abort on OOM or stop. No dependency added to game readers. */
-        {
-            extern bool sf_recent_read(void);
-            static unsigned deferred, expired;
-            uint64_t begin = armGetSystemTick();
-            unsigned slept = 0;
-            while (!__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE)
-                   && __atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE)==O2N_STOP_NONE
-                   && sf_recent_read()) {
-                if (armGetSystemTick()-begin >= 384000u) { expired++; break; }
-                svcSleepThread(500000);
-                slept++;
-            }
-            if (slept && (++deferred == 1 || !(deferred % 16)))
-                O2N_INFO("P316: pump deferred %u expired %u",deferred,expired);
-        }
         o2n_logfile_pump();
         g_o2n_step = "waiting";
         rested = armGetSystemTick();
@@ -1629,7 +1573,6 @@ static void focus_changed(int focus)
     }
 }
 
-SfGraphics sf_graphics;
 int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              const O2nBootHooks *hooks, char *err, size_t errsz)
 {
@@ -1657,10 +1600,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_log_set_level(cfg->log_level);
     o2n_logfile_set_mirror(hooks ? hooks->print : NULL);
     log_header(cfg, game);
-    sf_graphics = sf_resolve(cfg);
-    O2N_INFO("P324: scene %ux%u floor %x FSR %u FG %u shadow %u texture %u",
-             sf_graphics.width, sf_graphics.height, sf_graphics.floor_bits,
-             (unsigned)sf_graphics.fsr, (unsigned)sf_graphics.fg, sf_graphics.shadow, cfg->texture_size);
     o2n_logfile_pump();
 
     /* 1. Self-test. */
@@ -2174,9 +2113,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     log_memory("before load");
     o2n_logfile_pump();
 
-    /* 4. Load into the arena source. Each module's stubs go right after it
-       (o2n/layout.h), sized by its scan, which moves the modules after it
-       up: the heap grows as they are loaded. */
+    /* 4. Load into the arena source. */
     g_b.extra = O2N_ALIGN_UP(modules_end, O2N_HEAP_ALIGN);
     rc = o2n_heap_set_extra(g_b.extra, &g_b.src);
     if (R_FAILED(rc)) {
@@ -2195,41 +2132,17 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     O2nPatch free_at = {.note = "found by its code"};
     for (uint32_t m = 0; m < g_b.lay.count; m++) {
         O2nModuleLayout *ml = &g_b.lay.mod[m];
-        /* modules_end: what is zeroed so far, as far as the modules reach. */
-        if (ml->offset + ml->size > modules_end) {
-            uint64_t grown = O2N_ALIGN_UP(ml->offset + ml->size, O2N_HEAP_ALIGN);
-            if (grown > g_b.extra) {
-                rc = o2n_heap_set_extra(grown, NULL);
-                if (R_FAILED(rc)) {
-                    FAIL("heap for 0x%lx bytes of modules: 0x%x", (unsigned long)grown, rc);
-                }
-                g_b.extra = grown;
-            }
-            memset((void *)(uintptr_t)(g_b.src + modules_end), 0,
-                   ml->offset + ml->size - modules_end);
-            modules_end = ml->offset + ml->size;
-        }
-        uint64_t len;
+        size_t len;
         u64 t0 = armGetSystemTick();
         snprintf(path, sizeof(path), "%s/%s", g_b.dump.exefs, ml->name);
-        FILE *f = open_input(path, &len);
-        if (!f) {
-            FAIL("cannot open or stat %s", path);
-        }
-        uint8_t *scratch = malloc(O2N_NSO_INPUT_SIZE);
-        if (!scratch) {
-            fclose(f);
-            FAIL("out of memory allocating NSO input buffer for %s", path);
+        uint8_t *file = read_file(path, &len, 0);
+        if (!file) {
+            FAIL("cannot read %s", path);
         }
         char perr[128];
-        int lrc = o2n_nso_load(&ml->hdr, read_at, f, len,
-                               (uint8_t *)(uintptr_t)(g_b.src + ml->offset), ml->size, scratch,
-                               O2N_NSO_INPUT_SIZE, perr, sizeof(perr));
-        free(scratch);
-        fclose(f);
-        if (lrc == -2) {
-            FAIL("SD I/O error reading NSO segments from %s", path);
-        }
+        int lrc = o2n_nso_load(&ml->hdr, file, len, (uint8_t *)(uintptr_t)(g_b.src + ml->offset),
+                               ml->size, perr, sizeof(perr));
+        free(file);
         if (lrc != 0) {
             FAIL("%s: %s", ml->name, perr);
         }
@@ -2256,24 +2169,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             FAIL("%s: %u instruction(s) the rewriter cannot translate; first %08x at text+0x%x",
                  ml->name, st.unsupported, st.first_unsupported_insn, st.first_unsupported_off);
         }
-        /* Wide modules borrow the end of the preceding stub area. */
-        uint64_t words = st.patch_words;
-        if (ml->split_bytes) {
-            o2n_rewrite_scan(text + ml->split_bytes / 4,
-                             (ml->hdr.seg[0].size - ml->split_bytes) / 4, &g_b.opt, &st);
-            words = st.patch_words;
-        }
-        if (m + 1 < g_b.lay.count) {
-            O2nModuleLayout *next = &g_b.lay.mod[m + 1];
-            if (next->size >= (128ull << 20)) {
-                next->split_bytes = next->hdr.seg[0].size;
-                if (next->split_bytes > (120u << 20)) {
-                    next->split_bytes = 120u << 20;
-                }
-                words += O2N_NEAR_BYTES / 4;
-            }
-        }
-        o2n_layout_set_stubs(&g_b.lay, m, words);
+        patch_words += st.patch_words;
         o2n_logfile_pump();
     }
     patch_words += o2n_hook_reserve_words(g_o2n_gfx_hook_count);
@@ -2323,15 +2219,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      (unsigned long)O2N_VIDEO_CAPTURE_BYTES);
         }
     }
-    uint64_t stub_bytes = 0;
-    for (uint32_t m = 0; m < g_b.lay.count; m++) {
-        stub_bytes += g_b.lay.mod[m].stub_size;
-    }
-    O2N_INFO("arena 0x%lx bytes (stubs 0x%lx beside the modules, patch area 0x%lx at +0x%lx), "
-             "stack 0x%lx",
-             (unsigned long)g_b.lay.total_size, (unsigned long)stub_bytes,
-             (unsigned long)g_b.lay.patch_size, (unsigned long)g_b.lay.patch_offset,
-             (unsigned long)g_b.stack_size);
+    O2N_INFO("arena 0x%lx bytes (patch area 0x%lx at +0x%lx), stack 0x%lx", (unsigned long)
+             g_b.lay.total_size, (unsigned long)g_b.lay.patch_size,
+             (unsigned long)g_b.lay.patch_offset, (unsigned long)g_b.stack_size);
 
     /* 5. Rewrite and map. */
     uint32_t self_rc;
@@ -2354,239 +2244,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             .patch_cap = g_b.lay.patch_size / 4,
             .patch_addr = g_b.dst + g_b.lay.patch_offset,
         };
-        size_t stub_used = 0;
         for (uint32_t m = 0; m < g_b.lay.count && wrc == 0; m++) {
             const O2nModuleLayout *ml = &g_b.lay.mod[m];
-            O2nRewriteTarget mt = {
-                .text = (uint32_t *)(uintptr_t)(g_b.src + ml->offset),
-                .text_words = ml->hdr.seg[0].size / 4,
-                .text_addr = g_b.dst + ml->offset,
-                .patch = (uint32_t *)(uintptr_t)(g_b.src + ml->stub_offset),
-                .patch_cap = ml->stub_size / 4,
-                .patch_addr = g_b.dst + ml->stub_offset,
-            };
+            t.text = (uint32_t *)(uintptr_t)(g_b.src + ml->offset);
+            t.text_words = ml->hdr.seg[0].size / 4;
+            t.text_addr = g_b.dst + ml->offset;
             O2nRewriteStats st;
-            if (!strcmp(ml->name, "main")) {
-                if (mt.text_words <= 0xbe2fcb4/4 || mt.text[0xbe2e880/4] != 0x2a1503e0u ||
-                    mt.text[0xbe2fcb4/4] != 0x2a1703e0u) {
-                    snprintf(rerr, sizeof(rerr), "P62 loop checkpoint mismatch");
-                    wrc = -1;
-                    break;
-                }
-                mt.text[0xbe2e880/4] = mt.text[0xbe2fcb4/4] = 0xd40000e1u;
-                /* Star Fox v131072, stock streamer_mode 1. Use the mode 2
-                   selection of bit-2 resources in this queue only. Keep the
-                   original package completion and allocation paths. */
-                if(mt.text_words<=0xb8afe24/4 || mt.text[0xb8afe24/4]!=0x71000b1fu ||
-                   mt.text[0xb8afc58/4]!=0xb9407bf8u) {
-                    snprintf(rerr,sizeof(rerr),"Star Fox queue selection mismatch");
-                    wrc=-1;break;
-                }
-                mt.text[0xb8afe24/4]=0x7100071fu;
-                O2N_INFO("P352: full-v3 Star Fox streamer selection active");
-                static const unsigned wake[][3] = {
-                    {0xbe32728,0x52800021,0x52800041}, /* SOCK_DGRAM */
-                    {0xbe3272c,0x528000c2,0x52800222}, /* IPPROTO_UDP */
-                    {0xbe32748,0x52800021,0x52800041},
-                    {0xbe3274c,0x528000c2,0x52800222},
-                    {0xbe3278c,0x34000680,0x34000800}, /* successful bind to getsockname */
-                    {0xbe328d8,0x34000120,0x34000220}, /* successful connect to return */
-                    {0xbe32920,0x29005ab3,0x29004eb4}, /* stp w20,w19,[x21] */
-                };
-                unsigned i=0;
-                for (;i<7;i++) if (wake[i][0]/4>=mt.text_words || mt.text[wake[i][0]/4]!=wake[i][1]) break;
-                if (i!=7) { snprintf(rerr,sizeof(rerr),"P62 local wake mismatch"); wrc=-1; break; }
-                for (i=0;i<7;i++) mt.text[wake[i][0]/4]=wake[i][2];
-                O2N_INFO("P316: local UDP wake pair");
-                if (mt.text[0xba52c8c/4] != 0x2a0803e0u) {
-                    snprintf(rerr,sizeof(rerr),"P62 watchdog marker mismatch"); wrc=-1; break;
-                }
-                mt.text[0xba52c8c/4] = 0xd40000e1u;
-                O2N_INFO("P316: watchdog observer ready");
-                if (mt.text[0xb8db948/4]!=0xfd001260u || mt.text[0xb8db9e4/4]!=0xfd000140u || mt.text[0xb8dbb24/4]!=0x53155136u || mt.text[0xb8dbb34/4]!=0x53155129u || mt.text[0xb8dbb48/4]!=0x52810009u || mt.text[0xb8dbb4c/4]!=0x1ad8093bu || mt.text[0xb8dbb50/4]!=0x14000008u || mt.text[0xb8dbb54/4]!=0xd503201fu || mt.text[0xb8dbb58/4]!=0xd503201fu || mt.text[0xb8dbb5c/4]!=0xd503201fu) { snprintf(rerr,sizeof(rerr),"light atlas mismatch"); wrc=-1; break; }
-                mt.text[0xb8db948/4]=0xd40000e1u;
-                mt.text[0xb8db9e4/4]=0xd40000e1u;
-                mt.text[0xb8dbb24/4]=0x53185d36u;
-                mt.text[0xb8dbb34/4]=0x53185d29u;
-                mt.text[0xb8dbb48/4]=0x52802009u;
-                mt.text[0xb8dbb4c/4]=0x52801018u;
-                mt.text[0xb8dbb50/4]=0x1ad8093bu;
-                mt.text[0xb8dbb54/4]=0x14000007u;
-                mt.text[0xb8dbb58/4]=0xd503201fu;
-                mt.text[0xb8dbb5c/4]=0xd503201fu;
-                if (mt.text[0xb8af574/4]!=0xb98003f4 || mt.text[0xb8af578/4]!=0xf9400668) {
-                    snprintf(rerr,sizeof(rerr),"streamer settings mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb8af574/4]=0xd40000e1u;
-                mt.text[0xb8af578/4]=0xb98003f4;
-                if (mt.text[0xb66a334/4]!=0xb9404be8) {
-                    snprintf(rerr,sizeof(rerr),"decal setting mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb66a334/4]=0xd40000e1u;
-                if (mt.text[0xb44b50c/4]!=0x9418223d) {
-                    snprintf(rerr,sizeof(rerr),"webcam update mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb44b50c/4]=0xd40000e1u;
-                if (mt.text[0xb66a208/4]!=0xb9404be8) {
-                    snprintf(rerr,sizeof(rerr),"frame count mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb66a208/4]=0xd40000e1u;
-                /* Star Fox v131072: the webcam update is already disabled.
-                   Do not create an unused Navi input texture in its separate
-                   first-use callback. Keep the context and existing exit. */
-                if (mt.text[0xba576c4/4]!=0xb40002c0u || mt.text[0xba5771c/4]!=0xf94006a8u ||
-                    mt.text[0xba57720/4]!=0xb40003c8u || mt.text[0xba57b4c/4]!=0x97f3ed7du ||
-                    mt.text[0xba58518/4]!=0xd000b909u) {
-                    snprintf(rerr,sizeof(rerr),"webcam Navi init mismatch"); wrc=-1; break;
-                }
-                mt.text[0xba5771c/4]=0xd40000e1u;
-                mt.text[0xba57720/4]=0x1400037eu; /* common function exit */
-                if (mt.text[0xba5b7a4/4]!=0xf9400840) {
-                    snprintf(rerr,sizeof(rerr),"navi context mismatch"); wrc=-1; break;
-                }
-                mt.text[0xba5b7a4/4]=0xd40000e1u;
-                const unsigned scale_a=0xb4498ac/4, scale_b=0xb45218c/4;
-                if (mt.text[scale_a]!=0xbd43a3e0 || mt.text[scale_a+1]!=0x1e270302 ||
-                    mt.text[scale_a+2]!=0x1e20c001 || mt.text[scale_a+3]!=0xf9419be9 ||
-                    mt.text[scale_b]!=0xbc5003a0 || mt.text[scale_b+1]!=0x2e21d921 ||
-                    mt.text[scale_b+2]!=0x52a71f48) {
-                    snprintf(rerr,sizeof(rerr),"handheld scale mismatch"); wrc=-1; break;
-                }
-                /* Move the independent integer load into the gate; keep FP operations native. */
-                for (unsigned i=3;i>0;i--) mt.text[scale_a+i]=mt.text[scale_a+i-1];
-                for (unsigned i=2;i>0;i--) mt.text[scale_b+i]=mt.text[scale_b+i-1];
-                mt.text[scale_a]=mt.text[scale_b]=0xd40000e1u;
-                if(mt.text[0xb45c0d4/4]!=0x395dc3e8u) {
-                    snprintf(rerr,sizeof(rerr),"light setting mismatch fog_allowed"); wrc=-1; break;
-                }
-                mt.text[0xb45c0d4/4]=0xd40000e1u;
-                if(mt.text[0xb45f6ac/4]!=0x394003e8u) {
-                    snprintf(rerr,sizeof(rerr),"light setting mismatch fog_enabled"); wrc=-1; break;
-                }
-                mt.text[0xb45f6ac/4]=0xd40000e1u;
-                if(mt.text[0xb463964/4]!=0x394243e8u) {
-                    snprintf(rerr,sizeof(rerr),"light setting mismatch gi_enabled"); wrc=-1; break;
-                }
-                mt.text[0xb463964/4]=0xd40000e1u;
-                if(mt.text[0xb45f870/4]!=0xb94003e8u) {
-                    snprintf(rerr,sizeof(rerr),"light setting mismatch fog_h"); wrc=-1; break;
-                }
-                mt.text[0xb45f870/4]=0xd40000e1u;
-                if (mt.text[0xb453cf4/4]!=0xb940f3e9) {
-                    snprintf(rerr,sizeof(rerr),"reserve page mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb453cf4/4]=0xd40000e1u;
-                if (mt.text[0xb453d5c/4]!=0xb94113e8 || mt.text[0xb8dfe48/4]!=0x79404264) {
-                    snprintf(rerr,sizeof(rerr),"atlas read mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb453d5c/4]=mt.text[0xb8dfe48/4]=0xd40000e1u;
-                if (mt.text[0xb44bd30/4]!=0x12003d08) {
-                    snprintf(rerr,sizeof(rerr),"shadow resolution mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb44bd30/4]=0xd40000e1u;
-                if (mt.text[0xb8c0ce0/4]!=0xb94003e8) {
-                    snprintf(rerr,sizeof(rerr),"max probes mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb8c0ce0/4]=0xd40000e1u;
-                if (mt.text[0xb453bf8/4]!=0xb85003a9) {
-                    snprintf(rerr,sizeof(rerr),"shadow initial mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb453bf8/4]=0xd40000e1u;
-                const unsigned sfwin=0xb751f70/4;
-                if (mt.text[sfwin]!=0x2a1b03e4 || mt.text[sfwin+1]!=0x0e0c3c03 ||
-                    mt.text[sfwin+2]!=0x9400020a) {
-                    snprintf(rerr,sizeof(rerr),"window arguments mismatch"); wrc=-1; break;
-                }
-                mt.text[sfwin]=mt.text[sfwin+1];
-                mt.text[sfwin+1]=0xd40000e1u;
-                if (mt.text[0xb8dfdac/4]!=0xf9579000 || mt.text[0xb8dfda8/4]!=0xaa0003f4) {
-                    snprintf(rerr,sizeof(rerr),"reserve site mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb8dfdac/4]=0xd40000e1u;
-                if (mt.text[0xb8afcec/4]!=0xb9006fe8 || mt.text[0xb8afce8/4]!=0x1a89b108) {
-                    snprintf(rerr,sizeof(rerr),"streamer inflight mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb8afcec/4]=0xd40000e1u;
-                if(mt.text[0xb8b0304/4]!=0xb94047e9 || mt.text[0xb8b01b0/4]!=0x34000aa1) {
-                    snprintf(rerr,sizeof(rerr),"streamer skip mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb8b0304/4]=0xd40000e1u;
-                if(mt.text[0xb7f0a18/4]!=0xf940128b || mt.text[0xb7f0a14/4]!=0x8b0a016a || mt.text[0xb7f0a94/4]!=0xb8b05996) {
-                    snprintf(rerr,sizeof(rerr),"size class mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb7f0a18/4]=0xd40000e1u;
-                if (mt.text_words <= 0xb7f0bd0/4 || mt.text[0xb7f0bcc/4] != 0xb9001d4bu ||
-                    mt.text[0xb7f0bc8/4] != 0x29033236u || mt.text[0xb7f0bd0/4] != 0xf9400e8bu) {
-                    snprintf(rerr,sizeof(rerr),"P161 split mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb7f0bcc/4]=0xd40000e1u;
-                mt.text[0xb7f0bd0/4]=0xd40000e1u;
-                if(mt.text[0xb451408/4]!=0xbd4003e8u || mt.text[0xb45140c/4]!=0x5291eec2u) {
-                    snprintf(rerr,sizeof(rerr),"dynres read mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb45140c/4]=mt.text[0xb451408/4];
-                mt.text[0xb451408/4]=0xd40000e1u;
-                if(mt.text[0xb451434/4]!=0xbd4003e9u || mt.text[0xb451438/4]!=0x528d9ec2u) {
-                    snprintf(rerr,sizeof(rerr),"dynres read mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb451438/4]=mt.text[0xb451434/4];
-                mt.text[0xb451434/4]=0xd40000e1u;
-                if(mt.text[0xb451464/4]!=0xbd4003eau || mt.text[0xb451468/4]!=0x529dfea2u) {
-                    snprintf(rerr,sizeof(rerr),"dynres read mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb451468/4]=mt.text[0xb451464/4];
-                mt.text[0xb451464/4]=0xd40000e1u;
-                if(mt.text[0xb451504/4]!=0xbd4003ecu || mt.text[0xb451508/4]!=0x528344a2u) {
-                    snprintf(rerr,sizeof(rerr),"dynres read mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb451508/4]=mt.text[0xb451504/4];
-                mt.text[0xb451504/4]=0xd40000e1u;
-                if(mt.text[0xb451530/4]!=0xbd4003edu || mt.text[0xb451534/4]!=0x5290b8e2u) {
-                    snprintf(rerr,sizeof(rerr),"dynres read mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb451534/4]=mt.text[0xb451530/4];
-                mt.text[0xb451530/4]=0xd40000e1u;
-                if(mt.text[0xb45155c/4]!=0xbd4003eeu || mt.text[0xb451560/4]!=0x529fcc42u) {
-                    snprintf(rerr,sizeof(rerr),"dynres read mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb451560/4]=mt.text[0xb45155c/4];
-                mt.text[0xb45155c/4]=0xd40000e1u;
-                if(mt.text[0xb451494/4]!=0x91318108u) {
-                    snprintf(rerr,sizeof(rerr),"dynres Y mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb451494/4]=0xd40000e1u;
-                if(mt.text[0xb4515b0/4]!=0xf94007e8u) {
-                    snprintf(rerr,sizeof(rerr),"dynres Y mismatch"); wrc=-1; break;
-                }
-                mt.text[0xb4515b0/4]=0xd40000e1u;
-                const unsigned initial = 0xb90d984 / 4;
-                if (initial >= mt.text_words || mt.text[initial] != 0xb98003f4u) {
-                    snprintf(rerr, sizeof(rerr), "P62 geometry mismatch");
-                    wrc = -1;
-                    break;
-                }
-                mt.text[initial] = 0xd2a00214u; /* mov x20, #0x100000 */
-                O2N_INFO("P316: transient geometry initial 1 MiB after settings");
-            }
-            if (m + 1 < g_b.lay.count && g_b.lay.mod[m + 1].split_bytes) {
-                mt.patch_cap -= O2N_NEAR_BYTES / 4;
-            }
-            if (ml->split_bytes) {
-                O2nRewriteTarget front = mt;
-                front.text_words = ml->split_bytes / 4;
-                front.patch_addr = mt.text_addr - O2N_NEAR_BYTES;
-                front.patch = mt.text - O2N_NEAR_BYTES / 4;
-                front.patch_cap = O2N_NEAR_BYTES / 4;
-                wrc = o2n_rewrite_apply(&front, &g_b.opt, &st, rerr, sizeof(rerr));
-                stub_used += front.patch_used;
-                mt.text += front.text_words;
-                mt.text_addr += ml->split_bytes;
-                mt.text_words -= front.text_words;
-            }
-            if (!wrc && mt.text_words) {
-                wrc = o2n_rewrite_apply(&mt, &g_b.opt, &st, rerr, sizeof(rerr));
-            }
-            stub_used += mt.patch_used;
+            wrc = o2n_rewrite_apply(&t, &g_b.opt, &st, rerr, sizeof(rerr));
             if (wrc != 0) {
                 char tmp[160];
                 snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, rerr);
@@ -2598,13 +2262,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2nS2Nifm nifm = {find_sym(O2N_S2_NIFM_GENERAL_SERVICE, false),
                               find_sym(O2N_S2_NIFM_CONVERT_V1, false)};
             o2n_s2_nifm_set_sdk(&nifm);
-            unsigned opus_found = 0;
-            for (unsigned i = 0; i < O2N_OPUS_SYMBOLS; i++) {
-                o2n_opus_sdk[i] = find_sym(o2n_opus_names[i], false);
-                opus_found += o2n_opus_sdk[i] != 0;
-            }
-            O2N_INFO("hwopus: %u SDK functions available", opus_found);
-            o2n_gfx_enable_audio(find_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE",false));
             o2n_gfx_set_attach_event(find_sym(O2N_SDK_ATTACH_EVENT, false));
         }
         /* Graphics hooks: after the rewrite, so they replace whatever it put
@@ -2911,10 +2568,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         if (wrc != 0) {
             FAIL("rewrite: %s", rerr);
         }
-        O2N_INFO("rewrite done: %zu stub words beside the modules, %zu patch words used of %zu "
-                 "(rewrite+map %lu ms)",
-                 stub_used, t.patch_used, t.patch_cap,
-                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+        O2N_INFO("rewrite done: %zu patch words used of %zu (rewrite+map %lu ms)", t.patch_used,
+                 t.patch_cap, (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
         o2n_logfile_pump();
         if (R_FAILED(rc)) {
             FAIL("MapProcessCodeMemory(0x%lx, 0x%lx bytes): 0x%x", (unsigned long)g_b.dst,
@@ -2937,13 +2592,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             FAIL("permissions for %s: 0x%x", ml->name, rc);
         }
         O2N_INFO("mapped %-8s at 0x%lx", ml->name, (unsigned long)(g_b.dst + ml->offset));
-        if (ml->stub_size) {
-            rc = svcSetProcessMemoryPermission(self, g_b.dst + ml->stub_offset, ml->stub_size,
-                                               Perm_Rx);
-            if (R_FAILED(rc)) {
-                FAIL("permissions for the stubs of %s: 0x%x", ml->name, rc);
-            }
-        }
     }
     {
         uint64_t text = 0, size = 0;
@@ -3087,8 +2735,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->frame_steps_reg, o2n_pgate_k_min(cfg->fps_limit, kmax), kmax,
                  o2n_pgate_k_min(cfg->fps_limit, kmax), cfg->fps_limit);
     }
-    o2n_stall_set_samples(102, 142);
-    O2N_INFO("P316: sample at 102 and 142 seconds");
+    o2n_stall_set_samples(gi->stall_sample_s[0], gi->stall_sample_s[1]);
     o2n_nvn_set_discard_pool(gi->nvn_discard_pool);
     o2n_nvn_set_barrier_l2(gi->barrier_l2);
     o2n_nvn_set_bind_cache(gi->bind_cache);
@@ -3648,18 +3295,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     hid[2].start = o2n_heap_base();
     hid[2].end = hid[2].start + O2N_LAUNCHER_HEAP + g_b.extra;
     g_o2n_gate.hidden_count = 3;
-    /* The stubs beside each module, named after it. */
-    for (uint32_t m = 0; m < g_b.lay.count && g_o2n_gate.hidden_count < O2N_GATE_MAX_HIDDEN;
-         m++) {
-        const O2nModuleLayout *ml = &g_b.lay.mod[m];
-        if (!ml->stub_size) {
-            continue;
-        }
-        O2nGateModule *h = &hid[g_o2n_gate.hidden_count++];
-        o2n_snprintf(h->name, sizeof(h->name), "%.7s.st", ml->name);
-        h->start = g_b.dst + ml->stub_offset;
-        h->end = h->start + ml->stub_size;
-    }
     g_o2n_gate.cave_start = g_b.cave;
     g_o2n_gate.cave_end = g_b.cave + g_b.cave_size;
     g_o2n_gate.heap_base = o2n_heap_base();
@@ -3793,8 +3428,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->scene_fxaa_opt ? gi->option[gi->scene_fxaa_opt - 1].name : "");
     }
     g_o2n_gfx.diagnostics = cfg->diagnostics;
-    g_o2n_gfx.draw_timing = true;
-    O2N_INFO("P316: runtime draw_timing forced on for GPU sampling");
+    g_o2n_gfx.draw_timing = cfg->draw_timing;
     g_o2n_gfx.draw_dump_sticks = cfg->draw_dump_sticks;
     g_o2n_gfx.record_buf = g_b.record;
     if (o2n_gfx_service_start()) {
@@ -3820,10 +3454,6 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     appletExit();
     boot_step("waiting for a free appletOE session");
     probe_applet_free();
-    {
-        Result audio_rc = audoutInitialize();
-        O2N_INFO("P316: audout before smExit rc 0x%x", audio_rc);
-    }
     boot_step("closing sm");
     /* The game connects to sm: itself, and the application's single session
        slot must be free for that. The launcher needs no new service from

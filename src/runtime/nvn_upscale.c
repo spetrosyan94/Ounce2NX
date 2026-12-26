@@ -31,7 +31,6 @@
  * then.
  */
 
-#include "o2n/starfox.h"
 #include <switch.h>
 
 #include <deko3d.h>
@@ -136,7 +135,7 @@ typedef struct {
     DkQueue q;
     DkCmdBuf cb;
     DkImage mid; /* FSR 1: EASU's result, the swapchain images' size */
-    uint32_t mid_w, mid_h, ana_w, ana_h;
+    uint32_t mid_w, mid_h;
     DkImage ana; /* FSR 1: EASU's edge analysis (RGBA16F), mid's size and a ring */
     /* The DLSS stand-in's FSR 1: an RGBA16F intermediate (the output's
        size) and its analysis, in one block. */
@@ -348,19 +347,6 @@ static void up_easu(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop,
 /* The mode's passes from the crop of src (tex_w x tex_h, descriptor 0) to
    dst of target (target_h high); FSR 1 through the analysis (as up_easu)
    and mid (descriptor 1, at least dst's size), then RCAS. */
-// RCAS only. The native renderer controls the scene dimensions.
-static float sf_rcas_step(float now, unsigned width) {
-    const float base=O2N_UP_FSR1_STRENGTH;
-    const float peak=0.93303299f;
-    if(width>sf_graphics.width)width=sf_graphics.width;
-    if(width<sf_graphics.width*7/8)width=sf_graphics.width*7/8;
-    float target=base+(peak-base)*(float)(sf_graphics.width-width)/(sf_graphics.width/8.0f);
-    float delta=target-now;
-    if(delta>0.004f)delta=0.004f;
-    if(delta< -0.004f)delta= -0.004f;
-    return now+delta;
-}
-
 static void up_record(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop,
                       const DkImageView *target, uint32_t target_h, O2nUpRect dst,
                       const DkImageView *mid, uint32_t mid_w, uint32_t mid_h,
@@ -368,18 +354,10 @@ static void up_record(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop
 {
     up_begin(s);
     O2nUpUniforms u;
-    bool intro_sharp=(g_up.mode==O2N_UP_FSR1 && !mid && !ana && !g_up.fxaa &&
-                      dst.w==1920 && dst.h==1080 && crop.w>=sf_graphics.min_w && crop.w<=sf_graphics.width &&
-                      crop.h>=sf_graphics.min_h && crop.h<=sf_graphics.height);
-    if(intro_sharp){
-        static unsigned samples;
-        if(++samples==1 || !(samples%120))
-            O2N_INFO("P316: intro SH_SHARP sample %u input %ux%u",samples,crop.w,crop.h);
-    }
-    if (intro_sharp || g_up.mode != O2N_UP_FSR1) {
+    if (g_up.mode != O2N_UP_FSR1) {
         /* O2N_UP_NONE (with FXAA): the same pass without
            sharpening, which leaves its centre tap, bilinear. */
-        float k = (intro_sharp || g_up.mode == O2N_UP_SHARP) ? O2N_UP_SHARP_STRENGTH : 0.0f;
+        float k = g_up.mode == O2N_UP_SHARP ? O2N_UP_SHARP_STRENGTH : 0.0f;
         o2n_up_uniforms(&u, crop, tex_w, tex_h, dst, target_h, g_up.flip_frag, k);
         up_pass(s, 0, up_fs(SH_SHARP), 0, ~0u, target, target_h, dst, &u);
         return;
@@ -387,18 +365,7 @@ static void up_record(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop
     O2nUpRect m = {0, 0, dst.w, dst.h};
     up_easu(s, tex_w, tex_h, crop, mid, mid_h, m, ana, ana_w, ana_h);
     dkCmdBufBarrier(g_up.cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
-    float strength=O2N_UP_FSR1_STRENGTH;
-    if(dst.w==1920 && dst.h==1080 && crop.w>=sf_graphics.min_w && crop.w<=sf_graphics.width && crop.h>=sf_graphics.min_h && crop.h<=sf_graphics.height){
-        static float current=O2N_UP_FSR1_STRENGTH;
-        static unsigned samples;
-        extern uint32_t sf_recent_scene_width(void);
-        unsigned world=sf_recent_scene_width();
-        current=sf_rcas_step(current,world ? world : crop.w);
-        strength=current;
-        if(++samples==1 || samples%120==0)
-            O2N_INFO("P316: RCAS sample %u input %ux%u world %u strength %u/10000",samples,crop.w,crop.h,world,(unsigned)(strength*10000.0f));
-    }
-    o2n_up_uniforms(&u, m, mid_w, mid_h, dst, target_h, g_up.flip_frag, strength);
+    o2n_up_uniforms(&u, m, mid_w, mid_h, dst, target_h, g_up.flip_frag, O2N_UP_FSR1_STRENGTH);
     up_pass(s, 1, up_fs(SH_RCAS), 1, ~0u, target, target_h, dst, &u);
 }
 
@@ -811,16 +778,16 @@ static bool up_setup(uint32_t mode, bool fxaa)
 /* FSR 1's intermediate, the swapchain images' size (a crop is never
    larger), and its edge analysis, a texel more each side: made once, in
    one block. */
-static bool up_mid(uint32_t w, uint32_t h, uint32_t aw, uint32_t ah)
+static bool up_mid(uint32_t w, uint32_t h)
 {
     if (g_up.mid_mem) {
-        return w <= g_up.mid_w && h <= g_up.mid_h && aw <= g_up.ana_w && ah <= g_up.ana_h;
+        return w <= g_up.mid_w && h <= g_up.mid_h;
     }
     DkImageLayout l, la;
     /* The 2D engine too: the scene upscaler copies the scene into it. */
     if (!up_layout(w, h, DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine,
                    DkImageFormat_RGBA8_Unorm, &l) ||
-        !up_layout(aw, ah, DkImageFlags_UsageRender, DkImageFormat_RGBA16_Float,
+        !up_layout(w + 2u, h + 2u, DkImageFlags_UsageRender, DkImageFormat_RGBA16_Float,
                    &la)) {
         return false;
     }
@@ -841,8 +808,6 @@ static bool up_mid(uint32_t w, uint32_t h, uint32_t aw, uint32_t ah)
     }
     dkImageInitialize(&g_up.mid, &l, g_up.mid_mem, 0);
     dkImageInitialize(&g_up.ana, &la, g_up.mid_mem, o_ana);
-    g_up.ana_w=aw; g_up.ana_h=ah;
-    O2N_INFO("P316: edge %ux%u mid %ux%u",aw,ah,w,h);
     g_up.mid_w = w;
     g_up.mid_h = h;
     O2N_INFO("NVN: upscale: FSR 1's intermediate is %ux%u, with its edge analysis %u KiB", w, h,
@@ -962,7 +927,7 @@ bool o2n_up_present(uint32_t mode, const DkFence *before, const DkImage *src,
     if (!g_up.ready || mode != g_up.mode) {
         return false;
     }
-    if (mode == O2N_UP_FSR1 && !up_mid(target_w,target_h,target_w+2,target_h+2)) {
+    if (mode == O2N_UP_FSR1 && !up_mid(target_w, target_h)) {
         return false;
     }
     if (dst.x + dst.w > target_w || dst.y + dst.h > target_h || !crop.w || !crop.h) {
@@ -992,7 +957,7 @@ bool o2n_up_present(uint32_t mode, const DkFence *before, const DkImage *src,
     ts[0] = ts[1] = ts[2] = ts[3] = 0;
     dkCmdBufReportCounter(cb, DkCounter_Timestamp, up_gpu(s * UP_SLICE + UP_O_TS));
     up_record(s, tex_w, tex_h, crop, &tv, target_h, dst, fsr ? &mv : NULL, g_up.mid_w,
-              g_up.mid_h, fsr ? &av : NULL, g_up.ana_w, g_up.ana_h);
+              g_up.mid_h, fsr ? &av : NULL, g_up.mid_w + 2u, g_up.mid_h + 2u);
     dkCmdBufReportCounter(cb, DkCounter_Timestamp, up_gpu(s * UP_SLICE + UP_O_TS + 16));
     dkCmdBufSignalFence(cb, done, true);
     dkCmdBufSignalFence(cb, &g_up.fence[s], false);
@@ -1046,20 +1011,16 @@ bool o2n_up_scene_ready(uint32_t mode, bool fxaa, uint32_t nvn_format, uint32_t 
     /* FSR 1 after FXAA reads FXAA's result from a target of its own (EASU
        writes the intermediate); the one-pass upscalers read it from the
        intermediate. */
-    return g_up.ready && !g_up.stuck && up_same(mode, fxaa) && ((mode==O2N_UP_SHARP && !fxaa) ? up_mid(sf_graphics.width,sf_graphics.height,sf_graphics.width+2,sf_graphics.height+2) : up_mid(w,h,sf_graphics.width+2,sf_graphics.height+2)) &&
+    return g_up.ready && !g_up.stuck && up_same(mode, fxaa) && up_mid(w, h) &&
            (!fxaa || mode != O2N_UP_FSR1 || up_fx(w, h, false));
 }
 
 bool o2n_up_scene(uint32_t mode, bool fxaa, const DkFence *before, const DkImage *img,
                   uint32_t w, uint32_t h, O2nUpRect vr, DkFence *done)
 {
-    extern bool sf_intro_filter(void);
-    bool intro=mode==O2N_UP_FSR1 && !fxaa && w==1920 && h==1080 &&
-        vr.w>=sf_graphics.min_w && vr.w<=sf_graphics.width && vr.h>=sf_graphics.min_h && vr.h<=sf_graphics.height && sf_intro_filter();
-    bool fsr = mode == O2N_UP_FSR1 && !intro;
+    bool fsr = mode == O2N_UP_FSR1;
     if (!g_up.ready || mode != g_up.mode || fxaa != g_up.fxaa || g_up.stuck || !g_up.mid_mem ||
-        (fsr && (vr.w+2u>g_up.ana_w || vr.h+2u>g_up.ana_h)) ||
-        (fsr || fxaa ? (w > g_up.mid_w || h > g_up.mid_h) : (vr.w > g_up.mid_w || vr.h > g_up.mid_h)) || !vr.w || !vr.h || vr.x + vr.w > w || vr.y + vr.h > h ||
+        w > g_up.mid_w || h > g_up.mid_h || !vr.w || !vr.h || vr.x + vr.w > w || vr.y + vr.h > h ||
         (fxaa && fsr && (!g_up.fx_mem || w > g_up.fx_w || h > g_up.fx_h || g_up.fx_fl))) {
         return false;
     }
@@ -1092,7 +1053,7 @@ bool o2n_up_scene(uint32_t mode, bool fxaa, const DkFence *before, const DkImage
         up_descriptors(s, &xv, &mv, &av, &tv);
         up_fxaa(s, w, h, crop, &xv, g_up.fx_h, fr);
         up_record(s, g_up.fx_w, g_up.fx_h, fr, &tv, h, dst, &mv, g_up.mid_w, g_up.mid_h, &av,
-                  g_up.ana_w, g_up.ana_h);
+                  g_up.mid_w + 2u, g_up.mid_h + 2u);
     } else if (fxaa) {
         /* FXAA from the scene into the intermediate (in place of the copy
            below), then the one pass from there over the whole target. */
@@ -1103,8 +1064,8 @@ bool o2n_up_scene(uint32_t mode, bool fxaa, const DkFence *before, const DkImage
         /* EASU from the scene into the intermediate, RCAS from there over
            the whole target. */
         up_descriptors(s, &tv, &mv, &av, NULL);
-        up_record(s, w, h, crop, &tv, h, dst, &mv, g_up.mid_w, g_up.mid_h, &av, g_up.ana_w,
-                  g_up.ana_h);
+        up_record(s, w, h, crop, &tv, h, dst, &mv, g_up.mid_w, g_up.mid_h, &av, g_up.mid_w + 2u,
+                  g_up.mid_h + 2u);
     } else {
         /* One pass: it cannot read the image it writes, so the scene is
            copied into the intermediate first (up_record's barrier waits for

@@ -170,9 +170,6 @@ static bool is_tick_read(uint32_t i)
 
 int o2n_rewrite_classify(uint32_t i, const O2nRewriteOptions *opt)
 {
-    if ((i & 0xffe0fc00u) == 0x6e809400u) { /* UDOT Vd.4S, Vn.16B, Vm.16B */
-        return O2N_SITE_UDOT;
-    }
     /* Pointer authentication. */
     if ((i & 0xFFFFFBFFu) == 0xD65F0BFFu) { /* RETAA, RETAB */
         return O2N_SITE_RET_PAC;
@@ -685,35 +682,9 @@ static bool emit_svc(Asm *a, uint32_t i, uint64_t ret, uint64_t gate)
     return put_b(a, ret);
 }
 
-/* Sum products in 32-bit lanes before accumulating. Keep both operands
-   live through UMULL2, including when either aliases the accumulator. */
-static bool emit_udot(Asm *a, uint32_t i, uint64_t ret)
-{
-    unsigned d = i & 31, n = (i >> 5) & 31, m = (i >> 16) & 31;
-    unsigned x = 0;
-    while (x == d || x == n || x == m) {
-        x++;
-    }
-    unsigned y = x + 1;
-    while (y == d || y == n || y == m) {
-        y++;
-    }
-    put(a, 0xadbf03e0u | (y << 10) | x); /* stp qx,qy,[sp,#-32]! */
-    put(a, 0x2e20c000u | (m << 16) | (n << 5) | x); /* umull */
-    put(a, 0x6e20c000u | (m << 16) | (n << 5) | y); /* umull2 */
-    put(a, 0x6e602800u | (x << 5) | x); /* uaddlp */
-    put(a, 0x6e602800u | (y << 5) | y);
-    put(a, 0x4ea0bc00u | (y << 16) | (x << 5) | x); /* addp */
-    put(a, 0x4ea08400u | (x << 16) | (d << 5) | d); /* add */
-    put(a, 0xacc103e0u | (y << 10) | x); /* ldp qx,qy,[sp],#32 */
-    return put_b(a, ret);
-}
-
 size_t o2n_rewrite_stub_words(uint32_t insn, const O2nRewriteOptions *opt)
 {
     switch (o2n_rewrite_classify(insn, opt)) {
-    case O2N_SITE_UDOT:
-        return 9;
     case O2N_SITE_LSE:
         return 24;
     case O2N_SITE_SVC:
@@ -733,9 +704,6 @@ long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
     long entry = 0;
     bool ok;
     switch (o2n_rewrite_classify(insn, opt)) {
-    case O2N_SITE_UDOT:
-        ok = emit_udot(&a, insn, ret);
-        break;
     case O2N_SITE_LSE:
         ok = is_casp(insn)  ? emit_casp(&a, insn, ret)
              : is_cas(insn) ? emit_cas(&a, insn, ret, opt ? opt->spin_count : 0)
@@ -857,7 +825,7 @@ int o2n_rewrite_apply(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewr
 const char *o2n_site_kind_name(int kind)
 {
     static const char *const names[O2N_SITE_KINDS] = {"ret_pac", "nop", "rcpc",
-                                                      "lse",     "svc", "tick", "udot"};
+                                                      "lse",     "svc", "tick"};
     if (kind >= 0 && kind < O2N_SITE_KINDS) {
         return names[kind];
     }

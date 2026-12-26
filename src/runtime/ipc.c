@@ -1,7 +1,4 @@
 #include "o2n/ipc.h"
-#ifdef __SWITCH__
-#include <switch/kernel/svc.h>
-#endif
 
 #include "o2n/config.h"
 #include "o2n/dlc.h"
@@ -171,8 +168,7 @@ int o2n_ipc_parse(const void *msg, size_t cap, int mode, O2nIpcMsg *m)
             /* Input object IDs follow the domain payload (data_size bytes,
                counted from the CMIF header). */
             m->num_in_objects = base[a + 1];
-            m->domain_data_size = (uint16_t)(o2n_rd32(base + a) >> 16);
-            size_t io = a + 16 + m->domain_data_size;
+            size_t io = a + 16 + ((size_t)base[a + 2] | ((size_t)base[a + 3] << 8));
             for (unsigned k = 0; k < m->num_in_objects && k < 4; k++) {
                 if (io + 4 * (k + 1) <= end) {
                     m->in_objects[k] = o2n_rd32(base + io + 4 * k);
@@ -228,7 +224,7 @@ typedef struct {
     uint16_t aliases;
 } Sess;
 
-enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_AOC, SESS_CHAT };
+enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_AOC };
 
 /* Domain objects whose interface is known: roots of known services, the
    objects known getters returned, and the runtime's local objects. Keyed by
@@ -344,9 +340,6 @@ static void desired_language(uint8_t *p)
     }
 }
 
-static void opus_reset(void);
-static void opus_close(uint32_t handle);
-
 void o2n_ipc_reset(void)
 {
     o2n_spin_lock(&g_lock);
@@ -355,7 +348,6 @@ void o2n_ipc_reset(void)
     g_key_count = 0;
     g_xlate_logged = 0;
     o2n_memset(g_objs, 0, sizeof(g_objs));
-    opus_reset();
     g_local_next = 0;
     g_domain_next = 0;
     g_seen_count = 0;
@@ -374,10 +366,10 @@ static Sess *find_locked(uint32_t handle)
     return NULL;
 }
 
-static bool name_handle(uint32_t handle, const char *name, uint8_t kind)
+void o2n_ipc_name_handle(uint32_t handle, const char *name)
 {
     if (!handle) {
-        return false;
+        return;
     }
     o2n_spin_lock(&g_lock);
     Sess *s = find_locked(handle);
@@ -387,17 +379,11 @@ static bool name_handle(uint32_t handle, const char *name, uint8_t kind)
     if (s) {
         s->handle = handle;
         s->domain = 0;
-        s->kind = kind;
+        s->kind = SESS_PLAIN;
         s->aliases = 0;
         o2n_strlcpy(s->name, name, sizeof(s->name));
     }
     o2n_spin_unlock(&g_lock);
-    return s != NULL;
-}
-
-void o2n_ipc_name_handle(uint32_t handle, const char *name)
-{
-    name_handle(handle, name, SESS_PLAIN);
 }
 
 static void sess_set_kind(uint32_t handle, uint8_t kind)
@@ -706,7 +692,7 @@ static const Xarg k_xarg[] = {
        2 with 128-506, and the SDK aborts on that. Switch 1's FastLoad (boost
        the CPU) is 1, as libnx names it (ApmCpuBoostMode_FastLoad). Its 2 is
        a power-saving mode. */
-    {O2N_IF_AM_COMMON_STATE, 66, 0, 2, 0, "P119 SetCpuBoostMode FastLoad to normal"},
+    {O2N_IF_AM_COMMON_STATE, 66, 0, 2, 1, "SetCpuBoostMode FastLoad"},
 };
 
 static uint32_t g_xarg_logged; /* bit per k_xarg entry */
@@ -899,7 +885,6 @@ void o2n_ipc_forget(uint32_t handle)
         s->aliases = 0;
     }
     o2n_spin_unlock(&g_lock);
-    opus_close(handle);
 }
 
 uint32_t o2n_ipc_take_all(uint32_t *out, uint32_t max)
@@ -1909,21 +1894,6 @@ void o2n_ipc_begin(O2nIpcCall *c, uint32_t handle, const void *msg, size_t cap)
         applet_begin(c, msg, cap);
         if (c->req.cmif && !c->req.control) {
             save_begin(c);
-        }
-    }
-    if (c->parsed && !c->req.control && !o2n_memcmp(c->name, "bsd:", 4) && c->req.payload_size >= 4) {
-        unsigned cmd=c->req.cmd;
-        if(cmd==26 || cmd==22 || cmd==23 || cmd==27)
-            O2N_INFO("P316: BSD lifecycle cmd %u arg %u",cmd,o2n_rd32(c->req.payload));
-        static unsigned requests;
-        if ((cmd==13 || cmd==14 || cmd==16 || cmd==18 || cmd==2) && __atomic_fetch_add(&requests,1,__ATOMIC_RELAXED)<18) {
-            FirstBuf buf = {0};
-            int n=walk_buffers(msg,cap,true,first_buf,&buf);
-            O2N_INFO("P316: BSD request %u arg0 %u buffers %d bytes %lu",cmd,o2n_rd32(c->req.payload),n,(unsigned long)buf.size);
-            if ((cmd==13 || cmd==14) && buf.size>=8 && g_readable && g_readable(buf.addr,8)) {
-                const uint8_t *b=(const uint8_t *)(uintptr_t)buf.addr;
-                O2N_INFO("P316: length %u family %u port nonzero %u localhost %u",b[0],b[1],(unsigned)(b[2]||b[3]),(unsigned)(o2n_rd32(b+4)==0x0100007fu));
-            }
         }
     }
     c->req.payload = NULL;
@@ -3006,535 +2976,9 @@ static bool title_data_refused(const O2nIpcCall *c, uint32_t cmd)
     return true;
 }
 
-/* Offline GameChat adapted from P4rfa1t/Ounce2NX 2294afd7. */
-/* nn::chat::Initialize aborts on a failed open. Keep this entire domain
-   local, including clones. IDs are scoped to this session. The inactive
-   chat state never signals the SDK's IsChatting event. */
-enum { CHAT_USER = 1, CHAT_SHIM, CHAT_LAYOUT, CHAT_CAMERA };
-
-static bool chat_command(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out,
-                         uint32_t *n_close)
-{
-    const O2nIpcMsg *r = &c->req;
-    uint8_t *b = msg;
-    uint32_t h = 0, obj = 0, rc = O2N_IPC_RC_UNKNOWN_COMMAND;
-    c->local = true;
-    c->local_kernel_rc = 0xd001; /* invalid message */
-    if (!c->parsed) {
-        return true;
-    }
-    if (r->type == 2) {
-        c->local_kernel_rc = O2N_IPC_KERNEL_SESSION_CLOSED;
-        return true;
-    }
-    bool clone = r->control && (r->cmd == 2 || r->cmd == 4);
-    bool event = r->domain && r->domain_cmd == 1 &&
-                 ((r->object_id == CHAT_SHIM && r->cmd >= 1 && r->cmd <= 7) ||
-                  (r->object_id == CHAT_LAYOUT && r->cmd == 1));
-    if (c->sm_get || clone || event) {
-        if (cap < (r->tipc ? 20u : event ? 64u : 48u) || !c->make_idle_handle) {
-            return true;
-        }
-        rc = c->make_idle_handle(&h);
-        if (!rc && !event && !name_handle(h, "chat:u", SESS_CHAT)) {
-            close_out[(*n_close)++] = h;
-            rc = O2N_IPC_RC_UNKNOWN_COMMAND;
-        }
-        if (rc) {
-            O2N_ERR("ipc chat:u: cannot create local handle (0x%x)", rc);
-            c->local_kernel_rc = rc;
-            return true;
-        }
-        if (c->sm_get) {
-            O2N_INFO("ipc chat:u: local offline session h%x", h);
-        }
-        if (r->tipc) {
-            o2n_wr32(b, 0);
-            o2n_wr32(b + 4, 0x80000001u);
-            o2n_wr32(b + 8, 1u << 5);
-            o2n_wr32(b + 12, h);
-            o2n_wr32(b + 16, 0);
-        } else if (event) {
-            /* One copy handle fits before the aligned domain reply. */
-            write_reply(msg, cap, 0, NULL, 0, NULL, 0);
-            o2n_wr32(b + 4, 0x8000000cu);
-            o2n_wr32(b + 8, 1u << 1);
-            o2n_wr32(b + 12, h);
-        } else {
-            write_plain_reply(msg, cap, 0, NULL, 0, &h, 1);
-        }
-        c->local_kernel_rc = 0;
-        return true;
-    }
-    if (r->control && r->cmif) {
-        uint8_t data[4] = {0};
-        if (r->cmd == 0 || r->cmd == 3) { /* ConvertToDomain, QueryPointerBufferSize */
-            o2n_wr32(data, r->cmd == 0 ? CHAT_USER : 0);
-            rc = 0;
-        }
-        if (write_plain_reply(msg, cap, rc, data, rc ? 0 : 4, NULL, 0)) {
-            c->local_kernel_rc = 0;
-        }
-        return true;
-    }
-    if (!r->domain) {
-        return true;
-    }
-    if (r->domain_cmd == 2) {
-        rc = 0;
-    } else if (r->domain_cmd == 1 && r->cmif) {
-        if (r->object_id == CHAT_USER) {
-            switch (r->cmd) {
-            case 0:
-                obj = CHAT_SHIM;
-                break;
-            case 2:
-                obj = CHAT_LAYOUT;
-                break;
-            case 3: /* Open virtual camera with PID and AppletResourceUserId. */
-                if (r->send_pid && r->domain_data_size == 24 && r->payload_size >= 8) {
-                    obj = CHAT_CAMERA;
-                }
-                break;
-            case 23: /* SetScreenSharingMode(u32), no video is shared */
-                if (r->domain_data_size == 20 && r->payload_size >= 4) {
-                    rc = 0;
-                }
-                break;
-            }
-        } else if (r->object_id == CHAT_LAYOUT && r->cmd == 0) {
-            rc = 0; /* initialize layout shim */
-        }
-        if (obj) {
-            rc = 0;
-        }
-    }
-    if (write_reply(msg, cap, rc, NULL, 0, &obj, obj ? 1 : 0)) {
-        c->local_kernel_rc = 0;
-    }
-    return true;
-}
-
-/* Opus adapter from P4rfa1t/Ounce2NX a0986c0, adapted for the local IPC buffer walker. */
-/* The old hwopus manager and decoder commands 0..9 stay on the real
-   service. Manager 100 opens a different, asynchronous codec protocol.
-   Its domain children use guest SDK software Opus and the SDK's I/O ring.
-   No libnx service state, heap allocation or worker thread is required. */
-const char *const o2n_opus_names[O2N_OPUS_SYMBOLS] = {
-    "_ZN2nn5codec28GetOpusDecoderWorkBufferSizeEii",
-    "_ZN2nn5codec21InitializeOpusDecoderEPNS0_15OpusDecoderTypeEiiPvm",
-    "_ZN2nn5codec21DecodeOpusInterleavedEPNS0_15OpusDecoderTypeEPmPiPsmPKvm",
-    "_ZN2nn5codec16ResetOpusDecoderEPNS0_15OpusDecoderTypeE",
-    "_ZN2nn5codec39GetOpusMultiStreamDecoderWorkBufferSizeEiiii",
-    "_ZN2nn5codec32InitializeOpusMultiStreamDecoderEPNS0_26OpusMultiStreamDecoderTypeEiiiiPKhPvm",
-    "_ZN2nn5codec32DecodeOpusMultiStreamInterleavedEPNS0_26OpusMultiStreamDecoderTypeEPmPiPsmPKvm",
-    "_ZN2nn5codec27ResetOpusMultiStreamDecoderEPNS0_26OpusMultiStreamDecoderTypeE",
-};
-uintptr_t o2n_opus_sdk[O2N_OPUS_SYMBOLS];
-
-#ifdef __SWITCH__
-extern uint64_t o2n_opus_call(uintptr_t fn, const uint64_t args[8], uintptr_t stack);
-#else
-static uint64_t o2n_opus_call(uintptr_t fn, const uint64_t args[8], uintptr_t stack)
-{
-    (void)stack;
-    return ((uint64_t (*)(const uint64_t *))fn)(args);
-}
-#endif
-
-#define OPUS_CLIENT 0x4f330001u
-#define OPUS_MANAGER 0x4f331000u
-#define OPUS_STACK (128u << 10)
-#define OPUS_BAD 0x7dc6fu
-
-typedef struct {
-    uint32_t domain, reader, writer, connection;
-    uint32_t count, stride, inputs, outputs, slots;
-    uint8_t *work, *io, *ring;
-    uintptr_t stack;
-    bool busy;
-} OpusManager;
-
-static OpusManager g_opus[8];
-static struct {
-    uint32_t handle;
-    uint64_t addr, size;
-} g_opus_tm[32];
-
-static void opus_reset(void)
-{
-    o2n_memset(g_opus, 0, sizeof(g_opus));
-    o2n_memset(g_opus_tm, 0, sizeof(g_opus_tm));
-}
-
-void o2n_opus_transfer(uint32_t handle, uint64_t addr, uint64_t size)
-{
-    if (!handle || !addr || size < OPUS_STACK || addr > UINT64_MAX - size) {
-        return;
-    }
-    o2n_spin_lock(&g_lock);
-    for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_opus_tm); i++) {
-        if (!g_opus_tm[i].handle) {
-            g_opus_tm[i].handle = handle;
-            g_opus_tm[i].addr = addr;
-            g_opus_tm[i].size = size;
-            break;
-        }
-    }
-    o2n_spin_unlock(&g_lock);
-}
-
-/* The title uses its only SM session. Keep the anonymous port as an
-   idle waitable handle, with completion state protected by g_lock. */
-static void opus_drop(OpusManager *m)
-{
-#ifdef __SWITCH__
-    if (m->writer) {
-        svcCloseHandle(m->writer);
-    }
-#endif
-    m->writer = m->connection = m->reader = 0;
-}
-
-static void opus_close(uint32_t handle)
-{
-    o2n_spin_lock(&g_lock);
-    for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_opus_tm); i++) {
-        if (g_opus_tm[i].handle == handle) {
-            g_opus_tm[i].handle = 0;
-        }
-    }
-    for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_opus); i++) {
-        if (g_opus[i].reader == handle) {
-            opus_drop(&g_opus[i]);
-        }
-    }
-    o2n_spin_unlock(&g_lock);
-}
-
-bool o2n_opus_clear(uint32_t handle, bool reset, uint32_t *rc)
-{
-    if (!handle) {
-        return false;
-    }
-    o2n_spin_lock(&g_lock);
-    for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_opus); i++) {
-        OpusManager *m = &g_opus[i];
-        if (m->reader != handle) {
-            continue;
-        }
-        *rc = 0;
-        if (m->connection) {
-            m->connection = 0;
-        } else if (reset) {
-            *rc = 0xfa01; /* InvalidState */
-        }
-        o2n_spin_unlock(&g_lock);
-        return true;
-    }
-    o2n_spin_unlock(&g_lock);
-    return false;
-}
-
-static uint32_t opus_signal(OpusManager *m)
-{
-    o2n_spin_lock(&g_lock);
-    if (m->writer) m->connection = 1;
-    o2n_spin_unlock(&g_lock);
-    return 0;
-}
-
-/* -2 no local event, -1 local but pending, otherwise first ready index. */
-int o2n_opus_ready(const uint32_t *handles, unsigned count)
-{
-    int ready = -2;
-    o2n_spin_lock(&g_lock);
-    for (unsigned i=0; i<count && ready<0; ++i) {
-        for (unsigned j=0; j<O2N_ARRAY_SIZE(g_opus); ++j) {
-            OpusManager *m=&g_opus[j];
-            if (handles[i] && handles[i]==m->reader) {
-                ready = m->connection ? (int)i : -1;
-                break;
-            }
-        }
-    }
-    o2n_spin_unlock(&g_lock);
-    return ready;
-}
-
-/* The 0x120 byte parameter is a tag, sample rate, channels, frame
-   duration (ns), and for multistream the stream counts and channel map. */
-static uint32_t opus_instance(const uint8_t *p, OpusManager *m, uint32_t id)
-{
-    uint32_t type = o2n_rd32(p), rate = o2n_rd32(p + 8), ch = o2n_rd32(p + 12);
-    uint32_t streams = o2n_rd32(p + 24), stereo = o2n_rd32(p + 28);
-    if ((type && rate != 8000 && rate != 12000 && rate != 16000 && rate != 24000 &&
-         rate != 48000) || !ch || ch > 255 || type > 2 || (type == 1 && ch > 2) ||
-        (type == 2 && (!streams || streams > 255 || stereo > streams || streams + stereo > 255))) {
-        return 0;
-    }
-    unsigned k = type == 2 ? 4 : 0;
-    uint64_t args[8] = {rate, ch, streams, stereo};
-    if (type && (!o2n_opus_sdk[k] || !o2n_opus_sdk[k + 1] || !o2n_opus_sdk[k + 2] ||
-                 !o2n_opus_sdk[k + 3])) {
-        return 0;
-    }
-    uint64_t size = type ? o2n_opus_call(o2n_opus_sdk[k], args, 0) : 0;
-    if (size > (1u << 24) || (type && !size)) {
-        return 0;
-    }
-    if (!m) {
-        return (uint32_t)size + 128;
-    }
-    if (id >= m->count || size + 128 > m->stride) {
-        return 0;
-    }
-    uint8_t *d = m->work + (size_t)id * m->stride;
-    o2n_memset(d, 0, 128);
-    if (type) {
-        uint64_t init[8] = {(uintptr_t)(d + 64), rate, ch, streams, stereo,
-                            (uintptr_t)(p + 32), (uintptr_t)(d + 128), size};
-        if (type == 1) {
-            init[3] = init[6];
-            init[4] = size;
-        }
-        if ((uint32_t)o2n_opus_call(o2n_opus_sdk[k + 1], init, m->stack)) {
-            return 0;
-        }
-    }
-    o2n_wr32(d, type + 1);
-    o2n_wr32(d + 4, ch);
-    return 1;
-}
-
-static uint32_t opus_submit(OpusManager *m, const uint8_t *tasks, uint64_t bytes)
-{
-    if (!bytes || bytes % 16 || bytes / 16 > m->slots) {
-        return OPUS_BAD;
-    }
-    uint32_t tail = o2n_rd32(m->ring + 4);
-    uint32_t head = __atomic_load_n((uint32_t *)(m->ring + 68), __ATOMIC_ACQUIRE);
-    uint32_t n = m->slots + 1;
-    if (tail >= n || head >= n || bytes / 16 > (head + n - tail - 1) % n) {
-        return OPUS_BAD;
-    }
-    for (uint64_t pos = 0; pos < bytes; pos += 16) {
-        const uint8_t *t = tasks + pos;
-        uint32_t id = o2n_rd32(t) >> 16, buf = o2n_rd32(t + 4) & 65535;
-        uint32_t len = o2n_rd32(t + 8);
-        if (id >= m->count || buf >= m->slots || len > m->inputs) {
-            return OPUS_BAD;
-        }
-    }
-    for (uint64_t pos = 0; pos < bytes; pos += 16) {
-        const uint8_t *t = tasks + pos;
-        uint32_t id = o2n_rd32(t) >> 16, buf = o2n_rd32(t + 4) & 65535;
-        uint32_t len = o2n_rd32(t + 8), result = OPUS_BAD, produced = 0;
-        uint8_t *d = m->work + (size_t)id * m->stride;
-        uint8_t *in = m->io + (size_t)buf * ((uint64_t)m->inputs + m->outputs);
-        uint8_t *out = in + m->inputs;
-        uint32_t tag = o2n_rd32(d), ch = o2n_rd32(d + 4);
-        if (tag == 1 && len <= m->outputs) {
-            o2n_memcpy(out, in, len);
-            produced = len;
-            result = 0;
-        } else if ((tag == 2 || tag == 3) && ch && ch <= 255) {
-            unsigned k = tag == 3 ? 4 : 0;
-            uint64_t consumed = 0;
-            int32_t frames = 0;
-            uint64_t args[8] = {(uintptr_t)(d + 64), (uintptr_t)&consumed, (uintptr_t)&frames,
-                                (uintptr_t)out, m->outputs, (uintptr_t)in, len};
-            if (t[12]) {
-                o2n_opus_call(o2n_opus_sdk[k + 3], args, m->stack);
-            }
-            if (!(uint32_t)o2n_opus_call(o2n_opus_sdk[k + 2], args, m->stack) &&
-                frames >= 0 && (uint64_t)frames * ch * 2 <= m->outputs) {
-                produced = (uint32_t)frames * ch * 2;
-                result = 0;
-            }
-        }
-        uint8_t *entry = m->ring + 128 + tail * 64;
-        o2n_memcpy(entry, t, 8);
-        o2n_wr64(entry + 8, 0);
-        o2n_wr32(entry + 16, produced);
-        o2n_wr32(entry + 20, result);
-        tail = (tail + 1) % n;
-    }
-    __atomic_store_n((uint32_t *)(m->ring + 4), tail, __ATOMIC_RELEASE);
-    return opus_signal(m);
-}
-
-static uint32_t opus_open(O2nIpcCall *c, const uint8_t *p, uint32_t domain,
-                          uint32_t *obj, uint32_t *reader, uint32_t *id)
-{
-    uint64_t tm = o2n_rd64(p + 96), addr = o2n_rd64(p + 104), size = o2n_rd64(p + 112);
-    uint32_t io = o2n_rd32(p + 36), ring = o2n_rd32(p + 44);
-    uint32_t stride = o2n_rd32(p + 52), count = o2n_rd32(p + 56);
-    uint32_t input = o2n_rd32(p + 60), output = o2n_rd32(p + 64), slots = o2n_rd32(p + 68);
-    if (o2n_rd32(p) != 1 || !count || count > 65535 || !slots || slots > 255 ||
-        !input || !output || stride < 128 || ((addr | io | ring | stride) & 63) ||
-        tm < OPUS_STACK || (uint64_t)stride * count > tm - OPUS_STACK ||
-        !addr || addr > UINT64_MAX - size || size > UINT32_MAX ||
-        io + ((uint64_t)input + output) * slots > ring ||
-        ring + 128ull + (slots + 1ull) * 64 > size ||
-        (g_writable && !g_writable(addr, size))) {
-        return OPUS_BAD;
-    }
-    uint32_t rc = OPUS_BAD;
-    o2n_spin_lock(&g_lock);
-    uintptr_t base = 0;
-    for (unsigned i = 0; i < O2N_ARRAY_SIZE(g_opus_tm); i++) {
-        if (g_opus_tm[i].handle == c->req.handles[0] && g_opus_tm[i].size == tm &&
-            g_opus_tm[i].addr + tm == addr) {
-            base = g_opus_tm[i].addr;
-            break;
-        }
-    }
-    for (unsigned i = 0; base && i < O2N_ARRAY_SIZE(g_opus); i++) {
-        OpusManager *m = &g_opus[i];
-        if (m->domain || m->busy) {
-            continue;
-        }
-        uint32_t writer = 0;
-#ifdef __SWITCH__
-        rc = svcCreatePort(reader, &writer, 1, false, NULL);
-#else
-        rc = c->make_idle_handle ? c->make_idle_handle(reader) : OPUS_BAD;
-        writer = *reader;
-#endif
-        if (!rc) {
-            m->domain = domain;
-            m->writer = writer;
-            m->reader = *reader;
-            m->count = count;
-            m->stride = stride;
-            m->inputs = input;
-            m->outputs = output;
-            m->slots = slots;
-            m->work = (uint8_t *)base;
-            m->stack = base + OPUS_STACK;
-            m->work += OPUS_STACK;
-            m->io = (uint8_t *)(uintptr_t)(addr + io);
-            m->ring = (uint8_t *)(uintptr_t)(addr + ring);
-            *id = i;
-            *obj = OPUS_MANAGER + i;
-        }
-        break;
-    }
-    o2n_spin_unlock(&g_lock);
-    return rc;
-}
-
-static bool opus_command(O2nIpcCall *c, void *msg, size_t cap)
-{
-    O2nIpcMsg r;
-    if (!c->parsed || !c->req.domain || c->req.control ||
-        o2n_memcmp(c->name, "hwopus", 6) || (c->name[6] && c->name[6] != ':') ||
-        o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &r)) {
-        return false;
-    }
-    bool client = r.object_id == OPUS_CLIENT;
-    uint32_t index = r.object_id - OPUS_MANAGER;
-    bool manager = index < O2N_ARRAY_SIZE(g_opus);
-    if (!client && !manager && !(r.domain_cmd == 1 && r.cmd == 100)) {
-        return false;
-    }
-    c->local = true;
-    c->local_kernel_rc = 0xd001;
-    if (cap < 64) {
-        return true;
-    }
-    uint32_t rc = O2N_IPC_RC_UNKNOWN_COMMAND, obj = 0, reader = 0, value = 0, length = 0;
-    uint32_t domain = domain_make(c->handle);
-    FirstBuf buf = {0};
-    int buffers = walk_buffers(msg, cap, true, first_buf, &buf);
-    bool input = buffers == 1 && buf.addr && buf.size <= 255 * 16 &&
-                 (!g_readable || g_readable(buf.addr, buf.size));
-    bool valid = r.domain_cmd == 1 && r.cmif && !r.num_in_objects && !r.num_move &&
-                 r.domain_data_size >= 16 && r.domain_data_size - 16u <= r.payload_size;
-    if (domain && !client && !manager && valid && r.domain_data_size == 16 && !r.num_copy) {
-        obj = OPUS_CLIENT;
-        rc = 0;
-        if (first_seen(O2N_IF_NONE, 100, 10)) {
-            O2N_INFO("ipc hwopus: local asynchronous codec client using SDK software decoders");
-        }
-    } else if (domain && client) {
-        if (r.domain_cmd == 2) {
-            rc = 0;
-        } else if (valid && !r.num_copy && r.cmd == 0 && input && buf.size == 0x120) {
-            value = opus_instance((const uint8_t *)(uintptr_t)buf.addr, NULL, 0);
-            length = 4;
-            rc = value ? 0 : OPUS_BAD;
-        } else if (valid && !r.num_copy && r.cmd == 1 && r.domain_data_size == 20) {
-            value = OPUS_STACK;
-            length = 4;
-            rc = 0;
-        } else if (valid && r.cmd == 10 && r.num_copy == 2 && r.domain_data_size == 144) {
-            rc = opus_open(c, r.payload, domain, &obj, &reader, &value);
-            length = 4;
-        }
-    } else if (domain && manager) {
-        OpusManager *m = &g_opus[index];
-        o2n_spin_lock(&g_lock);
-        bool acquired = !m->busy && m->domain == domain;
-        if (acquired) {
-            m->busy = true;
-        }
-        o2n_spin_unlock(&g_lock);
-        if (acquired) {
-            if (valid && !r.num_copy) {
-                if (r.cmd == 0 && r.domain_data_size == 20 && input && buf.size == 0x120) {
-                    rc = opus_instance((const uint8_t *)(uintptr_t)buf.addr, m,
-                                       o2n_rd32(r.payload)) ? 0 : OPUS_BAD;
-                } else if (r.cmd == 1 && r.domain_data_size == 20) {
-                    uint32_t id = o2n_rd32(r.payload);
-                    if (id < m->count) {
-                        o2n_wr32(m->work + (size_t)id * m->stride, 0);
-                        rc = 0;
-                    }
-                } else if (r.cmd == 10 && input) {
-                    rc = opus_submit(m, (const uint8_t *)(uintptr_t)buf.addr, buf.size);
-                }
-            }
-            o2n_spin_lock(&g_lock);
-            if (r.domain_cmd == 2) {
-                opus_drop(m);
-                m->domain = 0;
-                rc = 0;
-            }
-            m->busy = false;
-            o2n_spin_unlock(&g_lock);
-        }
-    }
-    uint8_t data[4];
-    if ((client || manager) && r.domain_cmd == 1 &&
-        first_seen(O2N_IF_NONE, (r.cmd & 0xff) | (manager ? 256 : 0) | (rc ? 512 : 0), 14)) {
-        O2N_INFO("ipc hwopus: %s cmd %u result 0x%x input %lu bytes",
-                 client ? "client" : "manager", r.cmd, rc, (unsigned long)buf.size);
-    }
-    o2n_wr32(data, value);
-    if (write_reply(msg, cap, rc, data, rc ? 0 : length, &obj, obj ? 1 : 0)) {
-        if (reader) {
-            uint8_t *b = msg;
-            o2n_wr32(b + 4, 0x8000000eu);
-            o2n_wr32(b + 8, 2);
-            o2n_wr32(b + 12, reader);
-        }
-        c->local_kernel_rc = 0;
-    }
-    return true;
-}
-
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close)
 {
     *n_close = 0;
-    if (opus_command(c, msg, cap)) {
-        return true;
-    }
-    if ((c->sm_get && o2n_strcmp(c->sm_name, "chat:u") == 0) ||
-        (c->parsed && sess_kind(c->handle) == SESS_CHAT)) {
-        return chat_command(c, msg, cap, close_out, n_close);
-    }
     /* The close request of a shared fsp-srv session: the session stays open
        for the game's other references (fs_clone). */
     if (c->parsed && c->req.type == 2 && sess_aliases(c->handle)) {
@@ -3777,20 +3221,8 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
         have_resp = o2n_ipc_parse(msg, cap, mode, &resp) == 0 && (resp.cmif || resp.tipc);
         if (have_resp) {
             result = resp.result;
-            if (!result && !c->req.control && !o2n_memcmp(c->name,"bsd:",4) &&
-                resp.payload && resp.payload_size >= 8) {
-                static unsigned seen;
-                if (__atomic_fetch_add(&seen,1,__ATOMIC_RELAXED)<48 ||
-                    c->req.cmd==26 || c->req.cmd==22 || c->req.cmd==23 ||
-                    c->req.cmd==27 || c->req.cmd==2)
-                    O2N_INFO("P316: BSD cmd %u ret %d errno %u", c->req.cmd,
-                             (int32_t)o2n_rd32(resp.payload), o2n_rd32(resp.payload+4));
-            }
         }
     }
-    if (c->parsed && !c->req.control && !o2n_memcmp(c->name,"bsd:",4) &&
-        c->req.cmd==26 && (result || !have_resp || !resp.payload || resp.payload_size<8))
-        O2N_INFO("P316: BSD close no result kernel %x result %x",kernel_rc,result);
     /* A close request ends with the kernel's "connection closed" (0xf601)
        once the server has closed the session: the expected answer (libnx
        ignores it), not a failure. The game still gets the kernel's result. */

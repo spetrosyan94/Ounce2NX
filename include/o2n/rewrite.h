@@ -12,7 +12,6 @@
  *   lse      LD<op>/SWP/CAS (all sizes and orderings) -> LDXR/STXR stub;
  *            CASP (both sizes, all orderings) -> LDXP/STXP stub. With
  *            spin_entry a CAS that fails counts its try (o2n/spinsleep.h)
- *   udot     UDOT Vd.4S, Vn.16B, Vm.16B -> widening multiplies and pairwise sums
  *   svc      SVC #imm -> stub that calls the runtime's SVC gate
  *   tick     MRS CNTPCT_EL0/CNTVCT_EL0 -> stub that rescales the counter
  *            (Switch 2 SDKs convert ticks at 31.25 MHz; the Switch 1
@@ -41,7 +40,6 @@ typedef enum {
     O2N_SITE_LSE,
     O2N_SITE_SVC,
     O2N_SITE_TICK,
-    O2N_SITE_UDOT,
     O2N_SITE_KINDS,
 } O2nSiteKind;
 

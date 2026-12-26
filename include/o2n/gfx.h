@@ -85,8 +85,6 @@ typedef struct {
     bool nvn_window;     /* NVN presents on the game layer (service thread) */
 } O2nGfxRuntime;
 
-void o2n_gfx_enable_audio(uint64_t destroy_event);
-void o2n_gfx_vi_present(uint32_t number, uint64_t ticks);
 extern O2nGfxRuntime g_o2n_gfx;
 
 /* The SDK functions the runtime replaces (gfx.c). */

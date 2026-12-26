@@ -84,9 +84,6 @@ size_t o2n_gb_words(uint64_t size);
 bool o2n_gb_init(O2nGiveback *g, uint64_t base, uint64_t size, uint64_t *bits);
 
 /* True if the chunk at addr is given back now. */
-/* Only for a fresh range the caller verified is completely unmapped. */
-bool o2n_gb_defer_empty(O2nGiveback *g, uint64_t addr, uint64_t size);
-
 bool o2n_gb_is_out(const O2nGiveback *g, uint64_t addr);
 
 /* Bytes of the whole chunks inside [addr, addr + size) given back now (the

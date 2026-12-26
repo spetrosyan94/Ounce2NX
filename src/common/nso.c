@@ -75,9 +75,8 @@ uint64_t o2n_nso_image_size(const O2nNsoHeader *h)
     return O2N_ALIGN_UP(end, 0x1000);
 }
 
-int o2n_nso_load(const O2nNsoHeader *h, O2nReadAt read, void *ctx, uint64_t filelen,
-                 uint8_t *dst, size_t dstcap, uint8_t *scratch, size_t scratch_size,
-                 char *err, size_t errsz)
+int o2n_nso_load(const O2nNsoHeader *h, const uint8_t *file, size_t filelen, uint8_t *dst,
+                 size_t dstcap, char *err, size_t errsz)
 {
     static const char *const names[3] = {"text", "ro", "data"};
     if (o2n_nso_image_size(h) > dstcap) {
@@ -91,11 +90,7 @@ int o2n_nso_load(const O2nNsoHeader *h, O2nReadAt read, void *ctx, uint64_t file
         }
         uint8_t *out = dst + s->mem_off;
         if (s->compressed) {
-            long n = o2n_lz4_stream(read, ctx, s->file_off, s->file_size, scratch,
-                                    scratch_size, out, s->size);
-            if (n == -2) {
-                return -2;
-            }
+            long n = o2n_lz4_decompress(file + s->file_off, s->file_size, out, s->size);
             if (n != (long)s->size) {
                 if (err && errsz) {
                     o2n_snprintf(err, errsz, "%s: LZ4 decoded %ld of %u bytes", names[i], n,
@@ -103,8 +98,8 @@ int o2n_nso_load(const O2nNsoHeader *h, O2nReadAt read, void *ctx, uint64_t file
                 }
                 return -1;
             }
-        } else if (s->size && !read(ctx, s->file_off, out, s->size)) {
-            return -2;
+        } else {
+            o2n_memcpy(out, file + s->file_off, s->size);
         }
         if (s->hashed) {
             uint8_t digest[32];

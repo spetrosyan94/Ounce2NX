@@ -33,7 +33,6 @@
  * A deko3d error turns frame generation off for the rest of the run.
  */
 
-#include "o2n/starfox.h"
 #include <switch.h>
 
 #include <deko3d.h>
@@ -306,13 +305,43 @@ static DkGpuAddr fg_gpu(uint32_t off)
 bool o2n_nvn_set_frame_generation(uint32_t mode, uint32_t target, uint32_t flow_pct, void *pack,
                                   size_t pack_size, const char *pack_path)
 {
-    (void)mode;(void)target;(void)flow_pct;(void)pack_size;(void)pack_path;
-    free(pack);
-    if (!sf_graphics.fg) { g_fg.mode=O2N_FG_OFF; return false; }
-    g_fg.mode=O2N_FG_PERFORMANCE;
-    g_fg.step=o2n_fgs_step(60);
-    g_fg.target_auto=false;
-    O2N_INFO("P316: local midpoint 720p visible, no network");
+    g_fg.mode = mode < 3 ? mode : 0;
+    g_fg.step = o2n_fgs_step(target);
+    g_fg.target_auto = target == O2N_FG_TARGET_AUTO;
+    g_fg.flow_pct = flow_pct >= 25u && flow_pct <= 100u ? flow_pct : 0u;
+    free(g_fg.pack);
+    g_fg.pack = NULL;
+    g_fg.pack_size = 0;
+    if (g_fg.mode == O2N_FG_OFF) {
+        free(pack);
+        return false;
+    }
+    if (pack_size > O2N_FG_PACK_MAX || (!pack && pack_size)) {
+        /* Larger than any pack (only O2N_FG_PACK_MAX of it was read), or
+           there but not read (read_file) */
+        O2N_ERR("NVN: frame generation: the network pack %s (%lu KiB) %s; it stays off",
+                pack_path, (unsigned long)((pack_size + 1023u) >> 10),
+                pack_size > O2N_FG_PACK_MAX ? "is larger than any pack" : "could not be read");
+        free(pack);
+        g_fg.mode = O2N_FG_OFF;
+        return false;
+    }
+    LimitlessFgPackStatus st = limitless_fg_check_pack(pack, pack_size);
+    if (st != LimitlessFgPack_Ok) {
+        if (!pack) {
+            O2N_ERR("NVN: frame generation needs the network pack %s, made on a PC from your "
+                    "own Lossless.dll (docs/usage.md, \"Frame generation's network\"); it stays off",
+                    pack_path);
+        } else {
+            O2N_ERR("NVN: frame generation: the network pack %s is not usable (%s); it stays off",
+                    pack_path, limitless_fg_pack_status_text(st));
+        }
+        free(pack);
+        g_fg.mode = O2N_FG_OFF;
+        return false;
+    }
+    g_fg.pack = pack;
+    g_fg.pack_size = pack_size;
     return true;
 }
 
@@ -431,10 +460,9 @@ void o2n_nvn_cpu_boost(bool on)
     }
 }
 
-static bool sf_stop_gen;
 bool o2n_fg_paused(void)
 {
-    return sf_stop_gen || __atomic_load_n(&g_fg.boost, __ATOMIC_RELAXED);
+    return __atomic_load_n(&g_fg.boost, __ATOMIC_RELAXED);
 }
 
 static uint64_t fg_now(void)
@@ -598,21 +626,6 @@ static void fg_slice_done(uint32_t s)
         g_fg.o_ticks += e - a;
         g_fg.o_frames += kind == FG_TS_FIRST || kind == FG_TS_ALONE; /* the slices with a push */
         if (kind == FG_TS_FIRST) {
-            static uint64_t sf_ticks;
-            static unsigned sf_n,sf_over;
-            sf_ticks+=e-a;
-            sf_over+=(e-a)>4915200u;
-            if(++sf_n==120){
-                O2N_INFO("P316: 120 midpoint mean %lu us over8ms %u",(unsigned long)(sf_ticks*625/384/120000),sf_over);
-                uint64_t cap=0,used=0;
-                svcGetInfo(&cap,InfoType_TotalMemorySize,CUR_PROCESS_HANDLE,0);
-                svcGetInfo(&used,InfoType_UsedMemorySize,CUR_PROCESS_HANDLE,0);
-                if(cap<used || cap-used<(16ull<<20) || sf_ticks>120ull*6144000ull){
-                    sf_stop_gen=true;
-                    O2N_INFO("P316: stop midpoint free %lu MiB or average over 10ms",(unsigned long)((cap>=used?cap-used:0)>>20));
-                }
-                sf_ticks=0;sf_n=sf_over=0;
-            }
             g_fg.w_first_ticks += e - a;
             g_fg.w_first_timed++;
         } else if (kind == FG_TS_ALONE) {
@@ -835,7 +848,7 @@ static bool fg_init(uint32_t w, uint32_t h)
     c.quality = g_fg.mode == O2N_FG_QUALITY ? 1u : 0u;
     c.mode = LimitlessFgMode_2X;
     c.memblock_create = o2n_nvn_memblock;
-    c.generated_images = 1u;
+    c.generated_images = O2N_FGS_IMAGES;
     c.flow_scale = g_fg.flow_pct ? (float)g_fg.flow_pct / 100.0f : 0.0f;
     c.network_pack = g_fg.pack;
     c.network_pack_size = g_fg.pack_size;
@@ -878,14 +891,6 @@ bool o2n_fg_ready(uint32_t w, uint32_t h)
             g_fg.failed = true;
             return false;
         }
-        uint64_t total=0,used=0;
-        svcGetInfo(&total,InfoType_TotalMemorySize,CUR_PROCESS_HANDLE,0);
-        svcGetInfo(&used,InfoType_UsedMemorySize,CUR_PROCESS_HANDLE,0);
-        if(w!=1280 || h!=720 || total<used || total-used<(48ull<<20)){
-            O2N_INFO("P316: skipped FG %ux%u free %lu MiB",w,h,(unsigned long)(total>=used?(total-used)>>20:0));
-            g_fg.failed=true;return false;
-        }
-        O2N_INFO("P316: before FG free %lu MiB",(unsigned long)((total-used)>>20));
         if (!fg_init(w, h)) {
             fg_free();
             g_fg.failed = true;

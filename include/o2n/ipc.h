@@ -46,7 +46,6 @@ typedef struct {
     bool cmif;          /* CMIF header found */
     bool control;       /* CMIF control message (type 5 or 7) */
     bool domain;        /* CMIF domain header present */
-    uint16_t domain_data_size;
     uint8_t domain_cmd; /* requests: 1 SendMessage, 2 Close */
     uint32_t object_id;
     uint32_t num_in_objects;  /* domain requests */
@@ -106,7 +105,6 @@ typedef struct {
        bridge): set by the caller after o2n_ipc_begin. NULL: no such answer. */
     O2nIpcSendFn send;
     void *send_ctx;
-    uint32_t (*make_idle_handle)(uint32_t *out);
     /* Set by o2n_ipc_end. */
     uint32_t result; /* kernel result, else the CMIF/TIPC result */
     uint32_t streak; /* consecutive failures of this command, 0 after a success */
@@ -119,14 +117,6 @@ typedef struct {
 
 
 void o2n_ipc_reset(void);
-/* The asynchronous codec protocol uses the game's own software decoders. */
-enum { O2N_OPUS_SYMBOLS = 8 };
-extern const char *const o2n_opus_names[O2N_OPUS_SYMBOLS];
-extern uintptr_t o2n_opus_sdk[O2N_OPUS_SYMBOLS];
-void o2n_opus_transfer(uint32_t handle, uint64_t addr, uint64_t size);
-int o2n_opus_ready(const uint32_t *handles, unsigned count);
-bool o2n_opus_clear(uint32_t handle, bool reset, uint32_t *rc);
-
 void o2n_ipc_name_handle(uint32_t handle, const char *name);
 void o2n_ipc_forget(uint32_t handle);
 /* Removes every recorded session (the game's sm:, services and sub-sessions)

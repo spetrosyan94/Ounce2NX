@@ -145,12 +145,6 @@ typedef struct {
        dynamic_off). */
     bool dynamic;
     bool dynamic_set;
-    uint8_t sf_width;
-    uint8_t sf_drs;
-    uint8_t sf_fsr;
-    uint8_t sf_fg;
-    uint8_t sf_shadow;
-
     uint16_t floor_w, floor_h;
     bool floor_set;
     /* texture_size = full|2048|1024|512: the largest texture side drawn

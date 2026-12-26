@@ -34,7 +34,7 @@
 /* While the game presents: samples this long after its first frame. A game
    that keeps presenting one screen (a loop that does not move on) shows the
    same code in both. */
-static uint64_t k_sample_ns[] = {12ull * 1000000000ull, 36ull * 1000000000ull};
+static uint64_t k_sample_ns[] = {60ull * 1000000000ull, 150ull * 1000000000ull};
 #define STALL_SAMPLES (sizeof(k_sample_ns) / sizeof(k_sample_ns[0]))
 
 void o2n_stall_set_samples(uint32_t s1, uint32_t s2)
@@ -412,7 +412,7 @@ static void snap_thread(Snap *s)
                 s->dump = &g_dumps[g_ndumps++];
                 dump_regs(s, s->dump);
             }
-            if (g_o2n_gfx.diagnostics) peek_thread(s);
+            peek_thread(s);
         }
         uint64_t fp = ctx.fp;
         s->nret = 0;
@@ -569,7 +569,7 @@ static void report(void)
     for (uint32_t i = 0; i < n && total < STALL_THREADS; i++) {
         g_snaps[total++].handle = handles[i];
     }
-    g_ndumps = STALL_DUMPS; /* no memory dumps */
+    g_ndumps = 0;
     memset(g_peek_out, 0, sizeof(g_peek_out));
     o2n_pause_lock(); /* not while a memory reclaim has the game paused */
     for (uint32_t i = 0; i < total; i++) {
@@ -2113,7 +2113,7 @@ void o2n_stall_tick(void)
         uint64_t since = armTicksToNs(now - g_first_frame);
         /* Samples only with the diagnostics setting: they pause every game
            thread and write memory dumps. */
-        if (g_samples < STALL_SAMPLES &&
+        if (g_o2n_gfx.diagnostics && g_samples < STALL_SAMPLES &&
             since >= k_sample_ns[g_samples] && g_reports < STALL_MAX_REPORTS) {
             O2N_INFO("stall: sample %u, %lu s after the game's first frame: it presents (%u "
                      "frames since game entry, %u in the last 5 s); report %u",
